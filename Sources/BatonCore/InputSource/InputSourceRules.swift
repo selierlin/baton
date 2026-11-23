@@ -18,10 +18,6 @@ public struct InputSourceSettings: Codable, Sendable, Equatable {
     public var addressBarSourceID: String?
     /// 网站规则：可以整站一个源，也可以只在某个输入框（按 placeholder 关键字）里换
     public var siteRules: [SiteRule]
-    /// 自动学习：在同一个网站的同一个输入框里重复用同一个源，攒够次数自动建规则
-    public var learningEnabled: Bool
-    /// 还没攒够次数的组合
-    public var learnCandidates: [SiteRuleCandidate]
     /// 输入源 ID → 显示名。系统只给「当前装着的」源名字，卸载后就查不到了，
     /// 所以顺手存一份：换掉输入法时，失效提示才能说「搜狗拼音」而不是一串 bundle id。
     /// 只保留仍在用的和配置里引用到的，不会无限长。
@@ -34,8 +30,6 @@ public struct InputSourceSettings: Codable, Sendable, Equatable {
                 switchDelayMs: Int = 0,
                 addressBarSourceID: String? = nil,
                 siteRules: [SiteRule] = [],
-                learningEnabled: Bool = true,
-                learnCandidates: [SiteRuleCandidate] = [],
                 sourceNames: [String: String] = [:]) {
         self.enabled = enabled
         self.rules = rules
@@ -44,15 +38,12 @@ public struct InputSourceSettings: Codable, Sendable, Equatable {
         self.switchDelayMs = switchDelayMs
         self.addressBarSourceID = addressBarSourceID
         self.siteRules = siteRules
-        self.learningEnabled = learningEnabled
-        self.learnCandidates = learnCandidates
         self.sourceNames = sourceNames
     }
 
     // 旧版本只写了 enabled/rules/memory 三个键；缺省字段要能补默认值，不能让整份配置解码失败。
     private enum CodingKeys: String, CodingKey {
-        case enabled, rules, memory, ignored, switchDelayMs, addressBarSourceID, siteRules
-        case learningEnabled, learnCandidates, sourceNames
+        case enabled, rules, memory, ignored, switchDelayMs, addressBarSourceID, siteRules, sourceNames
     }
 
     public init(from decoder: Decoder) throws {
@@ -64,9 +55,6 @@ public struct InputSourceSettings: Codable, Sendable, Equatable {
         switchDelayMs = try container.decodeIfPresent(Int.self, forKey: .switchDelayMs) ?? 0
         addressBarSourceID = try container.decodeIfPresent(String.self, forKey: .addressBarSourceID)
         siteRules = try container.decodeIfPresent([SiteRule].self, forKey: .siteRules) ?? []
-        // 默认开着：自动学习是这个功能的默认形态，用户没关就是想要
-        learningEnabled = try container.decodeIfPresent(Bool.self, forKey: .learningEnabled) ?? true
-        learnCandidates = try container.decodeIfPresent([SiteRuleCandidate].self, forKey: .learnCandidates) ?? []
         sourceNames = try container.decodeIfPresent([String: String].self, forKey: .sourceNames) ?? [:]
     }
 
@@ -82,13 +70,6 @@ public struct InputSourceSettings: Codable, Sendable, Equatable {
         // 空数组不写，配置文件保持干净
         if !siteRules.isEmpty {
             try container.encode(siteRules, forKey: .siteRules)
-        }
-        // 开着是常态，只有关掉时才写一行 false
-        if !learningEnabled {
-            try container.encode(false, forKey: .learningEnabled)
-        }
-        if !learnCandidates.isEmpty {
-            try container.encode(learnCandidates, forKey: .learnCandidates)
         }
         if !sourceNames.isEmpty {
             try container.encode(sourceNames, forKey: .sourceNames)
@@ -107,32 +88,28 @@ public struct MissingSource: Sendable, Equatable, Identifiable {
     /// 引用了它的 App 数（规则和记忆里同一个 App 只算一次）
     public let appCount: Int
     public let siteRuleCount: Int
-    public let candidateCount: Int
     public let addressBar: Bool
 
     public init(sourceID: String,
                 name: String,
                 appCount: Int,
                 siteRuleCount: Int,
-                candidateCount: Int,
                 addressBar: Bool) {
         self.sourceID = sourceID
         self.name = name
         self.appCount = appCount
         self.siteRuleCount = siteRuleCount
-        self.candidateCount = candidateCount
         self.addressBar = addressBar
     }
 
     public var id: String { sourceID }
-    public var total: Int { appCount + siteRuleCount + candidateCount + (addressBar ? 1 : 0) }
+    public var total: Int { appCount + siteRuleCount + (addressBar ? 1 : 0) }
 
     /// 「2 个 App、1 条网站规则」这种给人看的明细
     public var breakdown: String {
         var parts: [String] = []
         if appCount > 0 { parts.append("\(appCount) 个 App") }
         if siteRuleCount > 0 { parts.append("\(siteRuleCount) 条输入框规则") }
-        if candidateCount > 0 { parts.append("\(candidateCount) 条学习记录") }
         if addressBar { parts.append("地址栏") }
         return parts.isEmpty ? "没有引用" : parts.joined(separator: "、")
     }
@@ -142,18 +119,16 @@ public struct MissingSource: Sendable, Equatable, Identifiable {
 public struct MigrationSummary: Sendable, Equatable {
     public let apps: Int
     public let siteRules: Int
-    public let candidates: Int
     public let addressBar: Bool
 
-    public init(apps: Int = 0, siteRules: Int = 0, candidates: Int = 0, addressBar: Bool = false) {
+    public init(apps: Int = 0, siteRules: Int = 0, addressBar: Bool = false) {
         self.apps = apps
         self.siteRules = siteRules
-        self.candidates = candidates
         self.addressBar = addressBar
     }
 
     public static let none = MigrationSummary()
-    public var total: Int { apps + siteRules + candidates + (addressBar ? 1 : 0) }
+    public var total: Int { apps + siteRules + (addressBar ? 1 : 0) }
     public var isEmpty: Bool { total == 0 }
 }
 
@@ -162,8 +137,8 @@ public enum InputSourceResolver {
     /// 这比强行切回默认源更不容易和用户手动切换打架。
     ///
     /// 优先级：忽略 > 地址栏 > 网站规则 > App 输入框规则 > App 规则 > 记忆。
-    /// 越具体越优先：同样是 Chrome，敲网址、在 GitHub 写评论、在中文站写内容，
-    /// 期望的源本来就不同；同样是钉钉，聊天框和搜索框也不同。
+    /// 越具体越优先：Chrome 敲网址、在 GitHub 写评论、在中文站写内容，期望的源不同；
+    /// 钉钉的聊天框和搜索框也不同。浏览器只区分到域名，输入框级别的区分留给 App。
     public static func target(for key: String,
                               settings: InputSourceSettings,
                               inAddressBar: Bool = false,
@@ -174,7 +149,7 @@ public enum InputSourceResolver {
         if inAddressBar, let bar = settings.addressBarSourceID, !bar.isEmpty {
             return bar
         }
-        if let site = SiteRuleMatcher.match(host: host, label: fieldLabel, rules: settings.siteRules),
+        if let site = SiteRuleMatcher.match(host: host, rules: settings.siteRules),
            !site.sourceID.isEmpty {
             return site.sourceID
         }

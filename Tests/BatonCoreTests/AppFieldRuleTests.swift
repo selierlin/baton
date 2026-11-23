@@ -93,156 +93,6 @@ final class AppFieldRuleTests: XCTestCase {
         XCTAssertNil(InputSourceResolver.target(for: dingTalk, settings: settings, fieldLabel: "搜索"))
     }
 
-    // MARK: - 学习
-
-    func testAppFieldNeedsTwoSightings() throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = try InputSourceService(hub: EventHub(), directory: directory)
-
-        let field = BrowserContext(kind: .field, host: nil, label: "搜索")
-        let first = Date()
-        service.recordLearn(context: field, key: dingTalk, sourceID: abc, now: first)
-        XCTAssertTrue(service.siteRules.isEmpty)
-        XCTAssertEqual(service.learnCandidates.first?.hits, 1)
-        XCTAssertEqual(service.learnCandidates.first?.app, dingTalk)
-
-        service.recordLearn(context: field, key: dingTalk, sourceID: abc,
-                            now: first.addingTimeInterval(60))
-        XCTAssertEqual(service.siteRules.count, 1)
-        XCTAssertEqual(service.siteRules.first?.app, dingTalk)
-        XCTAssertEqual(service.siteRules.first?.host, "")
-        XCTAssertEqual(service.siteRules.first?.keyword, "搜索")
-        XCTAssertEqual(service.siteRules.first?.learned, true)
-        XCTAssertTrue(service.learnCandidates.isEmpty)
-
-        // 落盘后仍然能解出来
-        let reread = try InputSourceService(hub: EventHub(), directory: directory)
-        XCTAssertEqual(reread.siteRules.first?.app, dingTalk)
-    }
-
-    func testAppFieldWithoutLabelIsNotLearned() throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = try InputSourceService(hub: EventHub(), directory: directory)
-
-        service.recordLearn(context: BrowserContext(kind: .field, host: nil, label: nil),
-                            key: dingTalk, sourceID: abc)
-        XCTAssertTrue(service.learnCandidates.isEmpty)
-        XCTAssertTrue(service.siteRules.isEmpty)
-    }
-
-    /// 没有 key（普通 App 但拿不到 bundle id）时不猜作用域
-    func testFieldWithoutScopeIsIgnored() throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = try InputSourceService(hub: EventHub(), directory: directory)
-
-        service.recordLearn(context: BrowserContext(kind: .field, host: nil, label: "搜索"),
-                            sourceID: abc)
-        XCTAssertTrue(service.learnCandidates.isEmpty)
-    }
-
-    func testTwoAppsLearnIndependently() throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = try InputSourceService(hub: EventHub(), directory: directory)
-
-        let field = BrowserContext(kind: .field, host: nil, label: "搜索")
-        let now = Date()
-        service.recordLearn(context: field, key: dingTalk, sourceID: abc, now: now)
-        service.recordLearn(context: field, key: dingTalk, sourceID: abc, now: now.addingTimeInterval(60))
-        service.recordLearn(context: field, key: "com.tencent.xinWeChat", sourceID: abc, now: now)
-
-        XCTAssertEqual(service.learnCandidates.count, 1)
-        XCTAssertEqual(service.learnCandidates.first?.app, "com.tencent.xinWeChat")
-        XCTAssertEqual(service.siteRules.count, 1)
-        XCTAssertEqual(service.siteRules.first?.app, dingTalk)
-    }
-
-    /// 手工配了同一个 App 的同一个框，攒了一半的候选就作废
-    func testManualAppRuleDropsCandidate() throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let store = try InputSourceStore(directory: directory)
-        var settings = InputSourceSettings()
-        settings.learnCandidates = [
-            SiteRuleCandidate(app: dingTalk, keyword: "搜索", sourceID: abc),
-            SiteRuleCandidate(app: dingTalk, keyword: "输入消息", sourceID: pinyin),
-        ]
-        try store.save(settings)
-
-        let service = try InputSourceService(hub: EventHub(), directory: directory)
-        service.addSiteRule(SiteRule(app: dingTalk, keyword: "搜索", sourceID: abc))
-        XCTAssertEqual(service.learnCandidates.map(\.keyword), ["输入消息"])
-        XCTAssertEqual(service.appFieldRules.count, 1)
-        XCTAssertEqual(service.appFieldRules.first?.app, dingTalk)
-    }
-
-    /// 网站候选不会被 App 规则的添加顺手清掉（作用域不同）
-    func testAddingAppRuleLeavesSiteCandidateAlone() throws {
-        let directory = try makeDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let store = try InputSourceStore(directory: directory)
-        var settings = InputSourceSettings()
-        settings.learnCandidates = [SiteRuleCandidate(host: "github.com", keyword: "搜索", sourceID: abc)]
-        try store.save(settings)
-
-        let service = try InputSourceService(hub: EventHub(), directory: directory)
-        service.addSiteRule(SiteRule(app: dingTalk, keyword: "搜索", sourceID: abc))
-        XCTAssertEqual(service.learnCandidates.count, 1)
-        XCTAssertEqual(service.learnCandidates.first?.host, "github.com")
-    }
-
-    // MARK: - 归一化与清理
-
-    func testNormalizeMergesLearnedAppRulesOfSameField() {
-        var rules = [
-            SiteRule(app: dingTalk, keyword: "输入消息", sourceID: pinyin, learned: true,
-                     createdAt: Date(timeIntervalSince1970: 100)),
-            SiteRule(app: dingTalk, keyword: "输入消息，@ 选择人", sourceID: pinyin, learned: true,
-                     createdAt: Date(timeIntervalSince1970: 200)),
-        ]
-        SiteRuleLearning.normalizeLearned(&rules)
-        XCTAssertEqual(rules.count, 1)
-        XCTAssertEqual(rules.first?.keyword, "输入消息")
-        XCTAssertEqual(rules.first?.createdAt, Date(timeIntervalSince1970: 100))
-    }
-
-    func testNormalizeKeepsSiteAndAppRulesSeparate() {
-        var rules = [
-            SiteRule(host: "search", keyword: "搜索", sourceID: abc, learned: true),
-            SiteRule(app: "search", keyword: "搜索", sourceID: pinyin, learned: true),
-        ]
-        SiteRuleLearning.normalizeLearned(&rules)
-        XCTAssertEqual(rules.count, 2)
-    }
-
-    func testCoveredAppCandidateIsDropped() {
-        var candidates = [
-            SiteRuleCandidate(app: dingTalk, keyword: "搜索", sourceID: abc),
-            SiteRuleCandidate(app: dingTalk, keyword: "搜索", sourceID: pinyin),
-        ]
-        SiteRuleLearning.dropCandidatesCoveredBy(
-            [SiteRule(app: dingTalk, keyword: "搜索", sourceID: abc, learned: true)],
-            &candidates
-        )
-        XCTAssertEqual(candidates.count, 1)
-        XCTAssertEqual(candidates.first?.sourceID, pinyin)
-    }
-
-    func testPruneDropsStaleLearnedAppRule() {
-        var rules = [
-            SiteRule(app: dingTalk, keyword: "搜索", sourceID: abc, learned: true,
-                     createdAt: Date().addingTimeInterval(-70 * 24 * 3600)),
-            SiteRule(app: dingTalk, keyword: "输入消息", sourceID: pinyin),
-        ]
-        let removed = SiteRuleLearning.pruneStale(&rules)
-        XCTAssertEqual(removed.count, 1)
-        XCTAssertEqual(rules.count, 1)
-        XCTAssertEqual(rules.first?.keyword, "输入消息")
-    }
-
     /// 同一个 App 的同一个框再加一次 = 改源，不会长出两行
     func testAddingSameAppFieldTwiceReplacesSource() throws {
         let directory = try makeDirectory()
@@ -258,7 +108,7 @@ final class AppFieldRuleTests: XCTestCase {
     // MARK: - 编解码
 
     func testAppRuleRoundTrip() throws {
-        let rule = SiteRule(app: dingTalk, keyword: "搜索", sourceID: abc, learned: true)
+        let rule = SiteRule(app: dingTalk, keyword: "搜索", sourceID: abc)
         let data = try JSONEncoder().encode(rule)
         let decoded = try JSONDecoder().decode(SiteRule.self, from: data)
         XCTAssertEqual(decoded, rule)
@@ -272,7 +122,8 @@ final class AppFieldRuleTests: XCTestCase {
         let rule = try JSONDecoder().decode(SiteRule.self, from: json)
         XCTAssertNil(rule.app)
         XCTAssertTrue(rule.isAppRule == false)
-        XCTAssertEqual(rule.id, "github.com|搜索")
+        // 网站规则只按域名，旧数据里残留的关键字不再参与 id
+        XCTAssertEqual(rule.id, "github.com")
     }
 
     func testAppRuleIDIsScoped() {

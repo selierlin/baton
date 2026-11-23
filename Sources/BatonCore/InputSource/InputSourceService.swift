@@ -33,20 +33,14 @@ public final class InputSourceService {
     /// 上一次处理过的焦点元素身份。用来判断「文案没了」是同一个框的事情，还是换了框
     private var lastFieldKey: String?
     /// 上一次「我们自己换的源」。换源通知分不清是谁换的，靠它把 Baton 自己的动作排掉，
-    /// 否则进输入框时自动切的那一下会被当成用户偏好学进去
+    /// 否则进输入框时自动切的那一下会被当成用户手动切换写进 App 记忆
     private var lastSelfSwitchAt: Date?
     /// 上一次我们想切到哪个源。切换后的通知到达时源已经不是它，说明被弹回了
     private var lastSelfTarget: String?
     /// 我们切完之后、源被别人改掉的时刻。用来区分「系统弹回」和「用户自己换回来」
     private var lastExternalOverrideAt: Date?
-    /// 同一条学习记录 1 秒内只算一次：Chrome 换源偶尔连发两条通知，
-    /// 不去重的话一次手动切换就能直接攒满建出规则
-    private var lastLearned: (id: String, at: Date)?
-    /// 上一次把「规则命中时间」写盘的时刻。命中可能很频繁，按小时节流；
-    /// 判断粒度是两个月，丢一小时的记录不影响结论
+    /// 上一次把「规则命中时间」写盘的时刻。命中可能很频繁，按小时节流
     private var lastHitPersistAt: Date?
-    /// 读 AX 不能上主线程，用户换源时才读一次，不用常驻轮询
-    private let learnQueue = DispatchQueue(label: "com.selier.baton.site-learn", qos: .utility)
     /// 当前系统里能选、已启用的源 ID。缓存起来，UI 每次刷新不必重新问 TIS
     private var installedIDs: Set<String> = []
     /// 每次切换 +1。延迟回读只在「还是同一次切换」时才作数，
@@ -60,9 +54,10 @@ public final class InputSourceService {
         self.hub = hub
         self.store = try InputSourceStore(directory: directory)
         self.settings = store.load()
-        // 只在启动时清一次：判定粒度是天，跑定时器不值当
-        normalizeLearnedRules()
-        pruneStaleRules()
+        // 旧版本自动学出来的字段级规则不再支持，启动时清一次
+        dropLearnedRules()
+        // 网站规则改成只按域名生效，旧的多条输入框规则合成一条
+        mergeSiteRules()
         // 启动时对一次账：Baton 没运行时换掉的输入法，通知没送到过
         refreshSourceAvailability()
     }
@@ -76,9 +71,6 @@ public final class InputSourceService {
     public var ignoredApps: Set<String> { settings.ignored }
     public var switchDelayMs: Int { settings.switchDelayMs }
     public var addressBarSourceID: String? { settings.addressBarSourceID }
-    public var isLearningEnabled: Bool { settings.learningEnabled }
-    /// 学习中还没攒够次数的组合
-    public var learnCandidates: [SiteRuleCandidate] { settings.learnCandidates }
 
     public func sourceName(id: String) -> String? {
         // 先查缓存：源被卸载后 TIS 里已经没有了，但配置里还引用着，得能说出它叫什么
@@ -159,13 +151,13 @@ public final class InputSourceService {
         syncFocusWatcher()
     }
 
-    /// 导入配置时整份替换。字段之间互相牵连（enabled / 规则 / 记忆 / 学习候选），
+    /// 导入配置时整份替换。字段之间互相牵连（enabled / 规则 / 记忆 / 网站规则），
     /// 逐个 setter 拼不出一份「原样」，所以给一个整份入口。
     public func replaceSettings(_ new: InputSourceSettings) {
         settings = new
-        // 导入的可能是别的机器上的旧配置：先清过期学习项、再对一次输入法可用性
-        normalizeLearnedRules()
-        pruneStaleRules()
+        // 导入的可能是别的机器上的旧配置：先清掉自动学习规则、合并网站规则、再对一次输入法可用性
+        dropLearnedRules()
+        mergeSiteRules()
         refreshSourceAvailability()
         persist()
         syncFocusWatcher()
@@ -189,29 +181,24 @@ public final class InputSourceService {
     /// 这条 App 规则属于哪个 App，给界面显示名字用
     public var appFieldBundleIDs: Set<String> { Set(settings.siteRules.compactMap { $0.app }) }
 
-    /// 同一个「作用域 + 关键字」只留一条，重复添加等于改源。
-    /// 作用域是域名（网站规则）或 bundle id（App 输入框规则）。
+    /// 网站规则一个域名一条，App 规则「同一个 App + 关键字」一条，重复添加等于改源。
     public func addSiteRule(_ rule: SiteRule) {
         var normalized = rule
         if let app = rule.app?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
             normalized.app = app
             normalized.host = ""
+            normalized.keyword = (rule.keyword?.isEmpty ?? true) ? nil : rule.keyword
         } else {
             normalized.app = nil
             let host = SiteRuleMatcher.normalizeHost(rule.host) ?? rule.host
             guard !host.isEmpty else { return }
             normalized.host = host
+            // 浏览器按链接级别切换，输入框关键字对网站规则不生效
+            normalized.keyword = nil
         }
-        normalized.keyword = (rule.keyword?.isEmpty ?? true) ? nil : rule.keyword
         guard !normalized.sourceID.isEmpty else { return }
 
         settings.siteRules.removeAll { $0.id == normalized.id }
-        // 手工配过的输入框，学习记录就作废：否则再重复两次，自动学到的会把手工这条覆盖掉
-        if let keyword = normalized.keyword {
-            settings.learnCandidates.removeAll {
-                $0.scope == normalized.scope && $0.keyword == keyword
-            }
-        }
         settings.siteRules.append(normalized)
         persist()
         syncFocusWatcher()
@@ -228,25 +215,6 @@ public final class InputSourceService {
     public func setSiteRuleSource(id: String, sourceID: String) {
         guard let index = settings.siteRules.firstIndex(where: { $0.id == id }) else { return }
         settings.siteRules[index].sourceID = sourceID
-        // 用户亲手改过的就不再是「学出来的」：去掉标记，也就不会再被启动清理带走
-        settings.siteRules[index].learned = nil
-        settings.siteRules[index].createdAt = nil
-        persist()
-    }
-
-    /// 关掉自动学习时顺手清空候选：留着不学也没用，重新打开时从头开始更符合直觉。
-    /// 已经建好的规则不动——那是用户看得到的既有配置。
-    public func setLearning(_ enabled: Bool) {
-        settings.learningEnabled = enabled
-        if !enabled {
-            settings.learnCandidates.removeAll()
-        }
-        persist()
-    }
-
-    public func clearLearnCandidates() {
-        guard !settings.learnCandidates.isEmpty else { return }
-        settings.learnCandidates.removeAll()
         persist()
     }
 
@@ -256,7 +224,7 @@ public final class InputSourceService {
     }
 
     /// 记一次命中。写盘按小时节流：每进一次输入框就可能命中一次，
-    /// 次次落盘没必要，而清理判定只看「两个月内有没有」。
+    /// 次次落盘没必要，设置页显示到分钟级就够用了。
     /// `internal` + `now` 参数是为了让测试能验证节流。
     func noteRuleHit(_ id: String, now: Date = Date()) {
         guard let index = settings.siteRules.firstIndex(where: { $0.id == id }) else { return }
@@ -266,29 +234,51 @@ public final class InputSourceService {
         persist()
     }
 
-    /// 启动清理：自动学的规则两个月没再命中，多半是当时临时用的站点。
-    /// 手工配的规则不动——那是用户自己写下来的配置。
-    /// 启动时把自动规则的关键字按现行规则重算一遍，并合并重复。
-    /// 老版本存的是整段 placeholder，产品名一改就多出一条同名规则。
-    private func normalizeLearnedRules() {
+    /// 网站规则现在只按域名生效。旧配置里同一个域名可能有多条带输入框关键字的行，
+    /// 合并成一条：优先保留最近命中过的，都没命中过就保留最后添加的那条。
+    private func mergeSiteRules() {
         let before = settings.siteRules
-        let candidatesBefore = settings.learnCandidates
-        SiteRuleLearning.normalizeLearned(&settings.siteRules)
-        SiteRuleLearning.normalizeCandidates(&settings.learnCandidates)
-        SiteRuleLearning.dropCandidatesCoveredBy(settings.siteRules, &settings.learnCandidates)
-        guard settings.siteRules != before || settings.learnCandidates != candidatesBefore else { return }
+        var indexByHost: [String: Int] = [:]
+        var result: [SiteRule] = []
+        for rule in before {
+            guard rule.app == nil else {
+                result.append(rule)
+                continue
+            }
+            guard let host = SiteRuleMatcher.normalizeHost(rule.host) else { continue }
+            var normalized = rule
+            normalized.host = host
+            normalized.keyword = nil
+            if let index = indexByHost[host] {
+                let existing = result[index]
+                if (rule.lastUsed ?? .distantPast) > (existing.lastUsed ?? .distantPast) {
+                    result[index] = normalized
+                }
+            } else {
+                indexByHost[host] = result.count
+                result.append(normalized)
+            }
+        }
+        guard result != before else { return }
+        settings.siteRules = result
         persist()
-        ActionLog.state("input.normalize",
-                        "规则 \(before.count) -> \(settings.siteRules.count)，候选 \(candidatesBefore.count) -> \(settings.learnCandidates.count)")
+        let removed = before.count - result.count
+        ActionLog.state("input.cleanup",
+                        removed > 0
+                            ? "网站规则改为按域名生效，合并掉 \(removed) 条输入框规则"
+                            : "网站规则改为按域名生效，清掉输入框关键字")
     }
 
-    private func pruneStaleRules() {
-        let removed = SiteRuleLearning.pruneStale(&settings.siteRules)
-        guard !removed.isEmpty else { return }
+    /// 字段级规则现在一律手动指定，旧版本自动学出来的行在启动时清掉。
+    /// 手工采集 / 填写的规则没有 `learned` 标记，原样保留。
+    private func dropLearnedRules() {
+        let before = settings.siteRules.count
+        settings.siteRules.removeAll { $0.learned == true }
+        let removed = before - settings.siteRules.count
+        guard removed > 0 else { return }
         persist()
-        let names = removed.map { "\($0.app ?? $0.host)›\($0.keyword ?? "整站")" }.joined(separator: ", ")
-        ActionLog.state("input.prune", "\(removed.count) 条：\(names)")
-        log.info("清理 \(removed.count) 条两个月没用过的自动规则")
+        ActionLog.state("input.cleanup", "删除 \(removed) 条自动学习规则")
+        log.info("清理 \(removed) 条自动学习规则")
     }
 
     /// 地址栏 / 网站规则 / App 输入框规则都要靠轮询焦点，一条都没配就一点开销都不产生。
@@ -384,7 +374,7 @@ public final class InputSourceService {
     /// 迁移：把指向旧源的所有配置一次换成新源。
     ///
     /// 不做自动匹配——「搜狗拼音卸载了该换成谁」只有用户知道。这里只负责
-    /// 在用户选好之后把五处引用（App 规则 / 记忆 / 地址栏 / 网站规则 / 学习记录）改干净。
+    /// 在用户选好之后把四处引用（App 规则 / 记忆 / 地址栏 / 网站规则）改干净。
     @discardableResult
     public func migrateSource(from old: String, to new: String) -> MigrationSummary {
         guard old != new, installedIDs.contains(new) else { return .none }
@@ -405,25 +395,16 @@ public final class InputSourceService {
         var siteRules = 0
         for index in settings.siteRules.indices where settings.siteRules[index].sourceID == old {
             settings.siteRules[index].sourceID = new
-            // 用户刚确认过这条配置还在乎，顺手刷新时间：否则旧源失效期间从没命中过，
-            // 下次启动就会被「两个月没用」当临时站点清掉
+            // 用户刚确认过这条配置还在乎，顺手刷新命中时间，界面上的「上次命中」跟着更新
             settings.siteRules[index].lastUsed = Date()
             siteRules += 1
-        }
-        var candidates = 0
-        for index in settings.learnCandidates.indices where settings.learnCandidates[index].sourceID == old {
-            settings.learnCandidates[index].sourceID = new
-            candidates += 1
         }
 
         let summary = MigrationSummary(apps: apps.count,
                                        siteRules: siteRules,
-                                       candidates: candidates,
                                        addressBar: addressBar)
         guard !summary.isEmpty else { return .none }
 
-        // 两个源各自攒过同一个框的候选：迁移后变成重复项，合并成一条，次数取大的
-        mergeDuplicateCandidates()
         persist()
         refreshSourceAvailability()
         ActionLog.state("input.migrate", "\(old) -> \(new)：\(summary.total) 处")
@@ -449,7 +430,6 @@ public final class InputSourceService {
         var ids = Set(settings.rules.values)
         ids.formUnion(settings.memory.values)
         ids.formUnion(settings.siteRules.map(\.sourceID))
-        ids.formUnion(settings.learnCandidates.map(\.sourceID))
         if let bar = settings.addressBarSourceID {
             ids.insert(bar)
         }
@@ -469,10 +449,6 @@ public final class InputSourceService {
         for rule in settings.siteRules where !installedIDs.contains(rule.sourceID) {
             siteCounts[rule.sourceID, default: 0] += 1
         }
-        var candidateCounts: [String: Int] = [:]
-        for candidate in settings.learnCandidates where !installedIDs.contains(candidate.sourceID) {
-            candidateCounts[candidate.sourceID, default: 0] += 1
-        }
         var bars = Set<String>()
         if let bar = settings.addressBarSourceID, !installedIDs.contains(bar) {
             bars.insert(bar)
@@ -480,7 +456,6 @@ public final class InputSourceService {
 
         let ids = Set(appKeys.keys)
             .union(siteCounts.keys)
-            .union(candidateCounts.keys)
             .union(bars)
 
         missingSources = ids.map { id in
@@ -488,27 +463,11 @@ public final class InputSourceService {
                           name: sourceName(id: id) ?? id,
                           appCount: appKeys[id]?.count ?? 0,
                           siteRuleCount: siteCounts[id] ?? 0,
-                          candidateCount: candidateCounts[id] ?? 0,
                           addressBar: bars.contains(id))
         }.sorted {
             if $0.total != $1.total { return $0.total > $1.total }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
-    }
-
-    private func mergeDuplicateCandidates() {
-        var merged: [SiteRuleCandidate] = []
-        for candidate in settings.learnCandidates {
-            if let index = merged.firstIndex(where: {
-                $0.scope == candidate.scope && $0.keyword == candidate.keyword
-            }) {
-                merged[index].hits = max(merged[index].hits, candidate.hits)
-                merged[index].lastSeen = max(merged[index].lastSeen, candidate.lastSeen)
-            } else {
-                merged.append(candidate)
-            }
-        }
-        settings.learnCandidates = merged
     }
 
     // MARK: - 事件处理
@@ -543,7 +502,15 @@ public final class InputSourceService {
 
         guard settings.enabled else { return }
         guard let target = InputSourceResolver.target(for: key, settings: settings) else { return }
-        applyTarget(target, key: key, appName: app.name ?? key)
+        // 这个 App 配了输入框规则时，先把决定权让给焦点轮询：App 记忆和输入框规则
+        // 常常是相反的两个源，先按记忆切一次、几十毫秒后再按规则切回来，中间那段
+        // 时间打出来的字会落在错的源上，豆包这类输入法还会因为来回切而掉状态。
+        // 等一轮焦点读不到（正文、读不到 AX）时，再在 160ms 后按 App 规则兜底。
+        let hasFieldRules = settings.siteRules.contains {
+            $0.app?.caseInsensitiveCompare(key) == .orderedSame
+        }
+        applyTarget(target, key: key, appName: app.name ?? key,
+                    minimumDelayMs: hasFieldRules ? 160 : 0)
     }
 
     /// 「还在这块输入框里、但读不到文案」时要不要保持现状。
@@ -610,10 +577,10 @@ public final class InputSourceService {
         }
         lastFieldKey = context.fieldKey
 
-        // 有域名就是浏览器里的网页，按网站规则走；普通 App 没有域名，看 App 输入框规则
+        // 有域名就是浏览器里的网页，按网站规则走（只看域名）；普通 App 没有域名，看 App 输入框规则
         let site = inBar
             ? nil
-            : SiteRuleMatcher.match(host: context.host, label: context.label, rules: settings.siteRules)
+            : SiteRuleMatcher.match(host: context.host, rules: settings.siteRules)
         let appRule = site != nil
             ? nil
             : SiteRuleMatcher.match(app: key, label: context.label, rules: settings.siteRules)
@@ -646,14 +613,16 @@ public final class InputSourceService {
     }
 
     /// 切到目标源，按设定的延迟执行。等待期间换 App / 用户自己换源就放弃。
-    private func applyTarget(_ target: String, key: String, appName: String, respectsDelay: Bool = true) {
+    /// `minimumDelayMs` 是内部用的最小等待：给焦点轮询一个先出结果、取消这次切换的机会。
+    private func applyTarget(_ target: String, key: String, appName: String,
+                             respectsDelay: Bool = true, minimumDelayMs: Int = 0) {
         guard catalog.contains(id: target) else {
             log.info("规则指向的输入源不存在，跳过：\(target, privacy: .public)")
             return
         }
         guard target != catalog.currentID else { return }
 
-        let delay = respectsDelay ? settings.switchDelayMs : 0
+        let delay = respectsDelay ? max(settings.switchDelayMs, minimumDelayMs) : 0
         guard delay > 0 else {
             select(target, appName: appName)
             return
@@ -677,19 +646,97 @@ public final class InputSourceService {
         lastSelfSwitchAt = Date()
         lastSelfTarget = target
         lastExternalOverrideAt = nil
-        let outcome = catalog.select(id: target)
-        ActionLog.state("input.switch",
-                        "\(outcome.before ?? "-") -> \(target) (\(appName)) "
-                        + "status=\(outcome.status) now=\(outcome.after ?? "-") "
-                        + "ok=\(outcome.changed)")
-        if outcome.accepted {
-            log.debug("切到 \(target, privacy: .public)（\(appName, privacy: .public)）")
-        } else {
-            log.error("切换输入源失败：\(target, privacy: .public) status=\(outcome.status)")
-        }
+
         switchSerial &+= 1
-        settle(target: target, appName: appName, serial: switchSerial,
-               scene: sceneToken, canRetry: !retrying)
+        let serial = switchSerial
+        let scene = sceneToken
+
+        let before = catalog.currentID
+        // CJKV 目标优先走进程级直接激活；提交了就不再走 TIS，避免两次切换互相打扰
+        if !retrying, before != target, submitDirectActivation(target: target, appName: appName, scene: scene) {
+            ActionLog.state("input.switch",
+                            "\(before ?? "-") -> \(target) (\(appName)) via=direct")
+        } else {
+            let outcome = catalog.select(id: target)
+            ActionLog.state("input.switch",
+                            "\(outcome.before ?? "-") -> \(target) (\(appName)) "
+                            + "status=\(outcome.status) now=\(outcome.after ?? "-") "
+                            + "ok=\(outcome.changed)")
+            if outcome.accepted {
+                log.debug("切到 \(target, privacy: .public)（\(appName, privacy: .public)）")
+            } else {
+                log.error("切换输入源失败：\(target, privacy: .public) status=\(outcome.status)")
+            }
+            if !retrying, outcome.before != target {
+                applyCJKVFix(target: target, appName: appName, serial: serial, scene: scene)
+            }
+        }
+        settle(target: target, appName: appName, serial: serial,
+               scene: scene, canRetry: !retrying)
+    }
+
+    /// 把输入源选择直接投给有键盘焦点的进程（CJKV 专用）。
+    ///
+    /// 返回 true 表示消息已提交，结果稍后由日志和 `settle` 对账；false 表示这条路不通，
+    /// 调用方继续走 `TISSelectInputSource`。失败回退也在回调里做——那时场景可能已经变了，
+    /// 所以只有还是同一个 App / 输入框时才补普通切换。
+    @discardableResult
+    private func submitDirectActivation(target: String, appName: String, scene: String) -> Bool {
+        guard catalog.isCJKV(id: target),
+              let source = catalog.tisSource(id: target) else { return false }
+        switch PrivateInputSourceSelector.prepare(source) {
+        case let .failure(error):
+            ActionLog.state("input.switch.direct",
+                            "prepare=\(error) target=\(target) (\(appName))")
+            return false
+
+        case let .success(request):
+            ActionLog.state("input.switch.direct",
+                            "submit target=\(target) pid=\(request.pid) (\(appName))")
+            PrivateInputSourceSelector.select(request) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success:
+                    ActionLog.state("input.switch.direct", "ok target=\(target) (\(appName))")
+                case let .failure(error):
+                    ActionLog.fail("input.switch.direct",
+                                   "error=\(error) target=\(target) (\(appName))，回退普通切换")
+                    guard self.settings.enabled, self.sceneToken == scene else { return }
+                    self.select(target, appName: appName, retrying: true)
+                }
+            }
+            return true
+        }
+    }
+
+    /// 中文输入源的「图标切了、输入上下文没切」补救。
+    ///
+    /// `TISSelectInputSource` 对豆包这类组字输入源常常只改全局选中项：菜单栏已经是中文，
+    /// 焦点里的输入框却仍按 ABC 处理，打出来还是英文字母；手动再切一次就好了。
+    /// 这里照 Input Source Pro 的做法——先切到非 CJKV 源，再用系统自己的
+    /// 「选择上一个输入法」快捷键切回目标，让输入上下文走一遍真正的切换流程。
+    ///
+    /// 只在可发事件（辅助功能已授权）且系统快捷键可用时做；否则维持原来的直接切换。
+    private func applyCJKVFix(target: String, appName: String, serial: Int, scene: String) {
+        guard catalog.isCJKV(id: target),
+              let bounce = catalog.nonCJKVSourceID(), bounce != target,
+              let shortcut = CJKVFix.previousInputSourceShortcut(),
+              AXIsProcessTrusted() else {
+            return
+        }
+        let bounced = catalog.select(id: bounce)
+        // 先切走没成功就不要发快捷键：那会切到「上一个源」，不一定是目标
+        guard bounced.after == bounce else { return }
+        ActionLog.state("input.switch.fix", "bounce=\(bounce) target=\(target) (\(appName))")
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            // 期间换了 App / 输入框（或又有新的切换）就作废，别把快捷键发到别的场景
+            guard let self, self.switchSerial == serial, self.sceneToken == scene else { return }
+            ActionLog.state("input.switch.fix",
+                            "shortcut target=\(target) from=\(self.catalog.currentID ?? "-") (\(appName))")
+            CJKVFix.post(shortcut)
+        }
     }
 
     /// 触发这次切换的场景快照：换了 App、换了输入框、进出地址栏都算场景变了。
@@ -763,10 +810,10 @@ public final class InputSourceService {
     /// 换源通知：可能是用户按了 ⌃Space 或点菜单，也可能是 Baton 自己刚切的。
     ///
     /// 只按时间去重、不看当前源：`TISSelectInputSource` 的通知有可能早于当前源生效，
-    /// 那时拿 `currentID` 比会认成「用户切了」，把切换前的旧源当成偏好学进去。
+    /// 那时拿 `currentID` 比会认成「用户切了」，把切换前的旧源写进 App 记忆。
     private func handleSelectedSourceChanged() {
         if let lastSelfSwitchAt, Date().timeIntervalSince(lastSelfSwitchAt) < 0.6 {
-            // 我们自己刚切的，忽略学习；记一笔是为了确认通知确实到了、
+            // 我们自己刚切的，不算用户意图；记一笔是为了确认通知确实到了、
             // 以及通知到达那一刻系统认为的当前源是什么（排查「切了却没生效」用）。
             // expected / since 一起记：current 和 expected 不一致，就说明这次通知
             // 不是对我们那次切换的回执，而是别人把源改掉了；since 用来分清是系统弹回还是用户自己切
@@ -783,121 +830,6 @@ public final class InputSourceService {
         // 或者第三方输入法自己改了状态。排查「怎么又变英文了」时这条最有用
         ActionLog.state("input.notify", "current=\(catalog.currentID ?? "-")")
         rememberCurrentSource()
-        learnFromField()
-    }
-
-    // MARK: - 自动学习
-
-    /// 用户手动换源后，看一眼焦点是不是落在输入框里。是就记一次。
-    ///
-    /// 浏览器和普通 App 一起支持：浏览器记「域名 + 关键字」，普通 App 记
-    /// 「bundle id + 关键字」。两种都只在用户真的手动换过源时才发生。
-    ///
-    /// 这里不靠 `BrowserFocusWatcher`：那个表只有在配了规则时才跑，
-    /// 而学习要在「什么规则都没有」时也能工作。换成在换源这一瞬间读一次，
-    /// 每次成本约 1ms，且跑在后台队列，比常驻 120ms 轮询省得多。
-    private func learnFromField() {
-        guard settings.enabled, settings.learningEnabled else { return }
-        // 地址栏的源是「敲网址」的临时状态，不该学成这个网站的偏好
-        guard !inAddressBar else { return }
-        guard let source = catalog.currentID else { return }
-        guard let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              app.activationPolicy == .regular,
-              let bundleID = app.bundleIdentifier else {
-            return
-        }
-        guard !settings.ignored.contains(bundleID) else { return }
-
-        let pid = app.processIdentifier
-        let isBrowser = BrowserContextReader.isSupported(bundleID)
-        learnQueue.async { [weak self] in
-            // 浏览器要连域名一起读，普通 App 只关心焦点是不是文本框；
-            // 普通 App 学习时排掉窗口标题（多半是文件名/文档名，换个文件就失效）
-            let context = isBrowser
-                ? BrowserContextReader.read(pid: pid, needHost: true)
-                : BrowserContextReader.readField(pid: pid, stableLabelOnly: true)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    // 读的过程中切走了 App，这份上下文不是这个源的场景
-                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-                    self?.recordLearn(context: context, key: bundleID, sourceID: source)
-                }
-            }
-        }
-    }
-
-    /// 攒一次学习记录。`internal` 是为了让测试绕过 AX 直接喂上下文。
-    ///
-    /// 有域名按网站规则记，没有域名按 App 规则记（`key` 是 bundle id）。
-    func recordLearn(context: BrowserContext,
-                     key: String? = nil,
-                     sourceID: String,
-                     now: Date = Date()) {
-        guard context.kind == .field,
-              let keyword = SiteRuleLearning.keyword(from: context.label) else {
-            return
-        }
-
-        let host = context.host.flatMap { $0.isEmpty ? nil : $0 }
-        let app = host == nil ? key : nil
-        guard host != nil || app != nil else { return }
-
-        // 同一条组合 1 秒内只算一次：Chrome 换源偶尔连发两条通知，
-        // 人不可能在 1 秒内为了同一个框换两次源
-        let id = "\(host.map { "site:\($0)" } ?? "app:\(app ?? "")")|\(keyword)|\(sourceID)"
-        if let lastLearned, lastLearned.id == id, now.timeIntervalSince(lastLearned.at) < 1 {
-            return
-        }
-
-        // 这个框已经有规则：手工配的是用户明确写下的配置，自动学习不去覆盖，
-        // 也不为它攒候选（在两个源之间来回切时，规则会被学来学去地翻）。
-        // 已经学出来的、源又一样，说明想要的结果早就在了，重复确认没有意义。
-        // 判定用「同一个框」而不是字符串相等：手工规则存的是整段 placeholder，
-        // 学出来的是它前半句，字符串永远对不上
-        let newRule = SiteRule(host: host ?? "", app: app, keyword: keyword, sourceID: sourceID)
-        if let existing = settings.siteRules.first(where: { SiteRuleMatcher.sameField($0, newRule) }),
-           existing.learned != true || existing.sourceID == sourceID {
-            return
-        }
-
-        lastLearned = (id, now)
-
-        var candidates = settings.learnCandidates
-        var rule: SiteRule?
-        if let host {
-            rule = SiteRuleLearning.record(host: host,
-                                           keyword: keyword,
-                                           sourceID: sourceID,
-                                           candidates: &candidates,
-                                           now: now)
-        } else if let app {
-            rule = SiteRuleLearning.record(app: app,
-                                           keyword: keyword,
-                                           sourceID: sourceID,
-                                           candidates: &candidates,
-                                           now: now)
-        }
-        settings.learnCandidates = candidates
-
-        if var rule {
-            rule.learned = true
-            // 同一个输入框只留一条：之前手动配过的，这次也按最新学到的来。
-            // 但创建时间沿用旧的——重复确认一次不该把 60 天清理的起算点往后推
-            let previous = settings.siteRules.first { $0.id == rule.id }
-            rule.createdAt = previous?.createdAt ?? now
-            rule.lastUsed = now
-            settings.siteRules.removeAll { $0.id == rule.id }
-            settings.siteRules.append(rule)
-            ActionLog.state("input.learn",
-                            "\(rule.app ?? rule.host) › \(rule.keyword ?? "整站") = \(sourceID)（第 \(SiteRuleLearning.threshold) 次）")
-            log.info("学到规则：\(rule.scope, privacy: .public) › \(rule.keyword ?? "-", privacy: .public)")
-            persist()
-            // 规则从无到有，轮询表得跟着起来，否则下次进这个框不会自动切
-            syncFocusWatcher()
-            return
-        }
-        persist()
     }
 
     private func rememberCurrentSource() {

@@ -586,7 +586,7 @@ private final class FlippedView: NSView {
 /// 「搜狗拼音 · 2 个 App、1 条网站规则   [选新源] [迁移]」
 ///
 /// 只负责发出迁移意图，具体替换哪些地方由 service 做：UI 层不需要知道
-/// 配置里还有地址栏和学习记录这些地方。
+/// 配置里还有地址栏和网站 / 输入框规则这些地方。
 @MainActor
 private final class MissingSourceRow: NSView {
     var onMigrate: ((String) -> Void)?

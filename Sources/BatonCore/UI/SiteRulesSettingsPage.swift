@@ -1,10 +1,10 @@
 import AppKit
 
-/// 网站规则设置页。
+/// 网站 / App 输入框规则设置页。
 ///
-/// 一条规则 = 域名 + 可选输入框关键字 + 输入法。关键字留空就是整站。
-/// 添加走「采集」：点按钮后 8 秒内去浏览器点那个输入框，域名和 placeholder 自动填上，
-/// 不用手抄无障碍文案（那个东西用户根本看不到）。
+/// 网站规则 = 域名 + 输入法，整站生效；App 规则 = App + 可选输入框关键字 + 输入法。
+/// 添加走「采集」：点按钮后 8 秒内切到目标。浏览器读到当前网站就弹编辑器；
+/// App 里点一下那个输入框，App 名和 placeholder 自动填上，不用手抄无障碍文案。
 @MainActor
 final class SiteRulesSettingsPage: NSView {
     var onChange: (() -> Void)?
@@ -14,20 +14,15 @@ final class SiteRulesSettingsPage: NSView {
     private let countLabel = NSTextField(labelWithString: "")
     private let rulesStack = NSStackView()
     private var rulesBox: SettingsListView!
-    private let captureButton = NSButton(title: "采集输入框规则…", target: nil, action: nil)
+    private let captureButton = NSButton(title: "采集规则…", target: nil, action: nil)
     private let captureNote = NSTextField(labelWithString: "")
-    private let learnCheck = NSSwitch()
-    private let learnCountLabel = NSTextField(labelWithString: "")
-    private let clearLearnButton = NSButton(title: "清空", target: nil, action: nil)
 
     private var captureTimer: Timer?
     private var captureDeadline: Date?
-    /// 采集期间看到过的域名：没等到输入框时退化成整站规则
-    private var captureHost: String?
 
     private var rows: [SiteRuleRow] = []
     private var hitTimer: Timer?
-    /// 规则表的指纹（id + 源）。自动学习会在后台把规则加进来，靠它发现变化并重建列表
+    /// 规则表的指纹（id + 源）。导入配置等外部改动靠它发现变化并重建列表
     private var rulesSignature = ""
 
     private static let captureSeconds: TimeInterval = 8
@@ -62,42 +57,16 @@ final class SiteRulesSettingsPage: NSView {
         captureNote.textColor = .secondaryLabelColor
         captureNote.lineBreakMode = .byWordWrapping
         captureNote.maximumNumberOfLines = 2
-        captureNote.stringValue = "点按钮后 8 秒内切到浏览器或任意 App，点一下要设置的输入框；停在页面正文就按整站设置。"
+        captureNote.stringValue = "点按钮后 8 秒内切到浏览器或任意 App：浏览器读到当前网站就建规则；App 里点一下要设置的输入框。"
 
         let buttonRow = NSStackView(views: [captureButton, captureNote])
         buttonRow.orientation = .horizontal
         buttonRow.alignment = .centerY
         buttonRow.spacing = 10
 
-        learnCheck.translatesAutoresizingMaskIntoConstraints = false
-        learnCheck.widthAnchor.constraint(equalToConstant: 38).isActive = true
-        learnCheck.target = self
-        learnCheck.action = #selector(learnChanged)
-
-        learnCountLabel.font = .systemFont(ofSize: 11)
-        learnCountLabel.textColor = .secondaryLabelColor
-        learnCountLabel.lineBreakMode = .byTruncatingTail
-        learnCountLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        clearLearnButton.bezelStyle = .rounded
-        clearLearnButton.controlSize = .small
-        clearLearnButton.target = self
-        clearLearnButton.action = #selector(clearLearn)
-
-        let learnRow = NSStackView(views: [learnCountLabel, clearLearnButton])
-        learnRow.orientation = .horizontal
-        learnRow.alignment = .centerY
-        learnRow.spacing = 8
-
         SettingsLayout.install([
             SettingsLayout.section("规则", [countRow(), rulesBox]),
             SettingsLayout.section("添加", [SettingsLayout.plain(buttonRow)]),
-            SettingsLayout.section("自动学习", [
-                SettingsLayout.row("自动学习输入框",
-                                   detail: "同一网站的同一输入框，第二次用同一个输入法就自动建规则；学出来的规则 60 天没用过会在下次启动时清掉",
-                                   control: learnCheck),
-                SettingsLayout.row("学习中", control: learnRow),
-            ]),
         ], in: self)
     }
 
@@ -114,7 +83,6 @@ final class SiteRulesSettingsPage: NSView {
         // 这一页也要判断「规则指向的源还在不在」，顺手对一次账
         service?.refreshSourceAvailability()
         rebuildRules()
-        reloadLearning()
     }
 
     /// 只用来看「上次命中」在走。设置窗口关掉就停，不常驻。
@@ -129,53 +97,25 @@ final class SiteRulesSettingsPage: NSView {
             }
             RunLoop.main.add(timer, forMode: .common)
             hitTimer = timer
-            // 窗口是复用的，重新打开时列表可能已经被后台学习改过了
+            // 窗口是复用的，重新打开时列表可能已经被导入配置改过了
             reload()
         }
     }
 
     private func refreshHits() {
         guard let service else { return }
-        // 自动学习会在用户看不见的时候加规则，靠指纹发现变化把列表重建出来
+        // 导入配置等外部改动不会走本页的 reload，靠指纹发现变化把列表重建出来
         if Self.signature(of: service.siteRules) != rulesSignature {
             rebuildRules()
-            reloadLearning()
             return
         }
         for row in rows {
             row.setLastHit(service.lastHit(ruleID: row.ruleID))
         }
-        reloadLearning()
     }
 
     private static func signature(of rules: [SiteRule]) -> String {
         rules.map { "\($0.id)=\($0.sourceID)" }.sorted().joined(separator: ";")
-    }
-
-    private func reloadLearning() {
-        guard let service else {
-            learnCheck.state = .off
-            learnCheck.isEnabled = false
-            learnCountLabel.stringValue = "输入法服务未启动"
-            clearLearnButton.isHidden = true
-            return
-        }
-        learnCheck.isEnabled = true
-        learnCheck.state = service.isLearningEnabled ? .on : .off
-
-        let candidates = service.learnCandidates
-        if !service.isLearningEnabled {
-            learnCountLabel.stringValue = "已关闭，不再自动建规则"
-        } else if candidates.isEmpty {
-            learnCountLabel.stringValue = "还没有学习中的组合"
-        } else {
-            learnCountLabel.stringValue = "\(candidates.count) 条组合，各再重复一次就自动生效"
-        }
-        // 具体是哪几个框在攒次数：鼠标停一下能看到，不占版面
-        learnCountLabel.toolTip = candidates.isEmpty ? nil : candidates.prefix(8).map {
-            "\($0.app ?? $0.host) › \($0.keyword) → \(service.sourceName(id: $0.sourceID) ?? $0.sourceID)（\($0.hits)/\(SiteRuleLearning.threshold)）"
-        }.joined(separator: "\n")
-        clearLearnButton.isHidden = candidates.isEmpty
     }
 
     private func rebuildRules() {
@@ -192,12 +132,12 @@ final class SiteRulesSettingsPage: NSView {
         let rules = service.siteRules
         rulesSignature = Self.signature(of: rules)
         countLabel.stringValue = rules.isEmpty
-            ? "还没有规则。一个网站或 App 可以配多条：整站一条，某些输入框各一条。"
-            : "\(rules.count) 条规则，越具体越优先（带关键字 > 整个作用域）"
+            ? "还没有规则。网站按域名一条；App 可以配多条，按输入框区分。"
+            : "\(rules.count) 条规则（网站按域名，App 按输入框关键字）"
         captureButton.isEnabled = captureTimer == nil
 
         guard !rules.isEmpty else {
-            rulesBox?.setEmptyText("点下面的「采集输入框规则…」，8 秒内去浏览器或任意 App 点一下输入框。")
+            rulesBox?.setEmptyText("点下面的「采集规则…」，8 秒内切到浏览器或目标 App。")
             return
         }
 
@@ -262,25 +202,10 @@ final class SiteRulesSettingsPage: NSView {
         }
     }
 
-    // MARK: - 自动学习
-
-    @objc private func learnChanged() {
-        service?.setLearning(learnCheck.state == .on)
-        reloadLearning()
-        onChange?()
-    }
-
-    @objc private func clearLearn() {
-        service?.clearLearnCandidates()
-        reloadLearning()
-        onChange?()
-    }
-
     // MARK: - 采集
 
     @objc private func beginCapture() {
         guard service != nil, captureTimer == nil else { return }
-        captureHost = nil
         captureDeadline = Date().addingTimeInterval(Self.captureSeconds)
         captureButton.isEnabled = false
         NSSound.beep()
@@ -297,13 +222,8 @@ final class SiteRulesSettingsPage: NSView {
         guard let deadline = captureDeadline else { return }
 
         guard Date() < deadline else {
-            let host = captureHost
             stopCapture()
-            if let host {
-                presentEditor(scope: .site, host: host, keyword: nil, capturedField: false)
-            } else {
-                captureNote.stringValue = "没读到输入框。确认切到了 Chrome / Safari 或目标 App，并且窗口没被最小化。"
-            }
+            captureNote.stringValue = "没读到输入框。确认切到了 Chrome / Safari 或目标 App，并且窗口没被最小化。"
             return
         }
 
@@ -316,19 +236,13 @@ final class SiteRulesSettingsPage: NSView {
             return
         }
 
-        // 浏览器：域名 + 网页输入框
+        // 浏览器：按域名切换。读到当前站点就够，不用点输入框——
+        // 地址栏、网页输入框、正文都归到同一个域名
         if BrowserContextReader.isSupported(bundleID) {
             let context = BrowserContextReader.read(pid: front.processIdentifier, needHost: true)
             guard let host = context.host, !host.isEmpty else { return }
-            switch context.kind {
-            case .field:
-                stopCapture()
-                presentEditor(scope: .site, host: host, keyword: context.label, capturedField: true)
-            case .page, .addressBar:
-                captureHost = host
-            case .unknown:
-                break
-            }
+            stopCapture()
+            presentEditor(scope: .site, host: host, keyword: nil, capturedField: false)
             return
         }
 
@@ -372,15 +286,13 @@ final class SiteRulesSettingsPage: NSView {
         let alert = NSAlert()
         alert.messageText = isApp
             ? (capturedField ? "新增 App 输入框规则（已采集输入框）" : "新增 App 输入框规则")
-            : (capturedField ? "新增网站规则（已采集输入框）" : "新增网站规则（整站）")
+            : "新增网站规则"
         if isApp {
             alert.informativeText = capturedField
                 ? "关键字按「包含」匹配输入框文案。同一个 App 可以配多条：聊天框一个源、搜索框另一个源。"
                 : "这个输入框读不到提示文案，先按整 App 建：该 App 里没被更具体规则命中的输入框都用这个源。"
         } else {
-            alert.informativeText = capturedField
-                ? "关键字按「包含」匹配输入框文案，站点改文案后要回来改。留空则整站生效。"
-                : "没等到输入框，按整站规则加。之后想限定到某个输入框，重新采集一次即可。"
+            alert.informativeText = "整个网站的所有输入框都用这个源。App 里的某个输入框要单独设置，用 App 规则。"
         }
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "取消")
@@ -458,7 +370,10 @@ private final class SiteRuleEditorView: NSView {
 
     init(scope: Scope, host: String, keyword: String, sources: [InputSourceInfo], selected: String?) {
         self.scope = scope
-        super.init(frame: NSRect(x: 0, y: 0, width: 340, height: 92))
+        // 网站规则只看域名；输入框关键字只有 App 规则用得上
+        let rowHeight: CGFloat = 30
+        let rowCount: CGFloat = scope.isApp ? 3 : 2
+        super.init(frame: NSRect(x: 0, y: 0, width: 340, height: rowCount * rowHeight + 2))
 
         hostField.stringValue = scope.isApp ? scope.appName : host
         hostField.placeholderString = scope.isApp ? "" : "github.com"
@@ -467,7 +382,7 @@ private final class SiteRuleEditorView: NSView {
         hostField.isSelectable = !scope.isApp
         if scope.isApp { hostField.textColor = .secondaryLabelColor }
         keywordField.stringValue = keyword
-        keywordField.placeholderString = scope.isApp ? "输入框提示文案，如「搜索」" : "留空 = 整站"
+        keywordField.placeholderString = "输入框提示文案，如「搜索」"
 
         for source in sources {
             sourcePopup.addItem(withTitle: source.name)
@@ -478,13 +393,12 @@ private final class SiteRuleEditorView: NSView {
             sourcePopup.selectItem(at: index)
         }
 
-        let rows: [(String, NSView)] = [
-            (scope.isApp ? "应用" : "域名", hostField),
-            ("输入框关键字", keywordField),
-            ("输入法", sourcePopup),
-        ]
+        let rows: [(String, NSView)] = scope.isApp
+            ? [("应用", hostField), ("输入框关键字", keywordField), ("输入法", sourcePopup)]
+            : [("域名", hostField), ("输入法", sourcePopup)]
+        let height = rowCount * rowHeight + 2
         for (offset, row) in rows.enumerated() {
-            let top = CGFloat(92 - 26 - offset * 30)
+            let top = height - 26 - CGFloat(offset) * rowHeight
             let label = NSTextField(labelWithString: row.0)
             label.font = .systemFont(ofSize: 11)
             label.textColor = .secondaryLabelColor
@@ -591,16 +505,6 @@ private final class SiteRuleRow: NSStackView {
             badge.font = .systemFont(ofSize: 9)
             badge.textColor = .tertiaryLabelColor
             badge.toolTip = "这条规则只在 \(title) 里生效，按输入框文案区分"
-            badge.setContentHuggingPriority(.required, for: .horizontal)
-            line.append(badge)
-        }
-
-        // 「自动」标出这条不是手工配的：用户看到规则自己长出来时，得能一眼知道来由
-        if rule.learned == true {
-            let badge = NSTextField(labelWithString: "自动")
-            badge.font = .systemFont(ofSize: 9)
-            badge.textColor = .tertiaryLabelColor
-            badge.toolTip = "Baton 学出来的：你在同一个输入框里两次用了这个输入法。删掉这行就不再自动切换"
             badge.setContentHuggingPriority(.required, for: .horizontal)
             line.append(badge)
         }

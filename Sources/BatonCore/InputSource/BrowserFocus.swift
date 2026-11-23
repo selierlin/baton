@@ -18,7 +18,8 @@ public struct BrowserContext: Equatable, Sendable {
     public let kind: Kind
     /// 规范化后的域名。`needHost == false` 时为 nil
     public let host: String?
-    /// 焦点输入框上能读到的文案（placeholder / title / description / identifier 里第一个非空的）
+    /// 焦点输入框上能读到的文案（placeholder / title / description / identifier 里第一个非空的）。
+    /// 只有普通 App 的输入框规则用；浏览器按域名切换，不读这个字段。
     public let label: String?
     /// 焦点元素的身份，只在读普通 App 时有值。用来区分「还是同一个框，只是文案没了」
     /// 和「换到了另一个读不到文案的框」——两者的后续处理完全相反。
@@ -123,9 +124,8 @@ public enum BrowserContextReader {
             return .unknown
         }
 
-        let label = kind == .field ? fieldLabel(focused) : nil
         let host = needHost ? addressBarHost(app: app, window: window, pid: pid) : nil
-        return BrowserContext(kind: kind, host: host, label: label)
+        return BrowserContext(kind: kind, host: host)
     }
 
     /// 读任意 App 里「焦点是不是落在文本框」以及这个框的文案。
@@ -136,11 +136,7 @@ public enum BrowserContextReader {
     ///
     /// 拿不到文案（很多自绘输入框没有 placeholder）时返回 `.field` + `label == nil`：
     /// 调用方据此知道「有输入框但没法按关键字区分」，也就不会误命中带关键字的规则。
-    ///
-    /// `stableLabelOnly`：学习时用。排掉 `AXTitle`——原生 App 的文本区标题往往是
-    /// 文档名（TextEdit 的「First Text View」、编辑器里的文件名），按它学出来的规则
-    /// 下次换个文件就不命中了。匹配时不需要这个限制，标题也是有效线索。
-    public static func readField(pid: pid_t, stableLabelOnly: Bool = false) -> BrowserContext {
+    public static func readField(pid: pid_t) -> BrowserContext {
         guard AXIsProcessTrusted() else { return .unknown }
 
         let app = AXUIElementCreateApplication(pid)
@@ -152,7 +148,7 @@ public enum BrowserContextReader {
         guard textRoles.contains(role) else { return .unknown }
         return BrowserContext(kind: .field,
                               host: nil,
-                              label: fieldLabel(focused, includeTitle: !stableLabelOnly),
+                              label: fieldLabel(focused),
                               fieldKey: elementKey(focused))
     }
 
@@ -170,9 +166,8 @@ public enum BrowserContextReader {
 
     /// 输入框的身份只能靠无障碍属性：placeholder 最稳定，其次是 title/description。
     /// 富文本编辑器经常一个都没有，那这条规则就不该命中（交给整站规则）。
-    private static func fieldLabel(_ element: AXUIElement, includeTitle: Bool = true) -> String? {
-        var candidates = [kAXPlaceholderValueAttribute]
-        if includeTitle { candidates.append(kAXTitleAttribute) }
+    private static func fieldLabel(_ element: AXUIElement) -> String? {
+        var candidates = [kAXPlaceholderValueAttribute, kAXTitleAttribute]
         candidates += [kAXDescriptionAttribute, kAXHelpAttribute, kAXIdentifierAttribute]
         for key in candidates {
             let text = string(element, key).trimmingCharacters(in: .whitespacesAndNewlines)
