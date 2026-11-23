@@ -27,6 +27,8 @@ public final class ClipboardService {
     private var ocrTasks: [String: Task<Void, Never>] = [:]
     /// 粘贴栈：还剩几条等着依次粘
     private var pasteStack: [ClipItem] = []
+    /// 栈上次写完后剪贴板的 changeCount。对不上就说明剪贴板被别处改过。
+    private var stackChangeCount = 0
     private var stackMonitor: Any?
     private var stackPasteDown = false
 
@@ -251,6 +253,7 @@ public final class ClipboardService {
 
         pasteStack = Array(items.dropFirst())
         write(first, plainText: false)
+        stackChangeCount = NSPasteboard.general.changeCount
         try? store.touch(id: first.id)
 
         let pasteKey = KeyboardLayout.keyCode(for: "v")
@@ -281,14 +284,36 @@ public final class ClipboardService {
     }
 
     private func advancePasteStack() {
-        guard let next = pasteStack.first else {
+        // 60ms 的延迟里连粘可能已经结束（最后一条粘完 / 被手工停掉），别再往下换
+        guard stackMonitor != nil else { return }
+        // 唯一的判断：剪贴板还是不是栈上次写的那份。不是就说明期间有人动过
+        // （⌘C、菜单复制、别的 App 写板）——连粘到此为止，别把新内容冲掉。
+        guard NSPasteboard.general.changeCount == stackChangeCount else {
             stopPasteStack()
+            return
+        }
+        guard let next = pasteStack.first else {
+            finishPasteStack()
             return
         }
         pasteStack.removeFirst()
         write(next, plainText: false)
+        stackChangeCount = NSPasteboard.general.changeCount
         try? store.touch(id: next.id)
         ActionLog.app("clip.stack", "next remaining=\(pasteStack.count)")
+    }
+
+    /// 最后一条已经粘出去：拆掉监听，并把剪贴板清空。
+    ///
+    /// 不清空的话，剪贴板里还是最后一条，下一次 `⌘V` 会把它再粘一遍 —— 看着像
+    /// 连粘还没结束。清空后 `⌘V` 没有内容可粘，就是用户感知的「粘完了」。
+    private func finishPasteStack() {
+        guard stackMonitor != nil else { return }
+        stopPasteStack()
+        NSPasteboard.general.clearContents()
+        // 自己改的剪贴板要记账，否则轮询会当成外部复制去读一条空板
+        hub.noteSelfPasteboardWrite()
+        ActionLog.app("clip.stack", "finish")
     }
 
     public func stopPasteStack() {

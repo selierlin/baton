@@ -472,6 +472,10 @@ final class PinWindowController: NSObject, NSWindowDelegate {
 
         panel.isFloatingPanel = true
         panel.level = .floating
+        // 贴图是常驻参考物，不能跟着 App 一起被藏起来。剪贴板面板关闭时会
+        // `NSApp.hide(nil)` 把前台交还，可隐藏窗口会被一起收走；贴图标成不可隐藏，
+        // 就只剩「交还前台」，屏幕上的图原地不动。
+        panel.canHide = false
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
