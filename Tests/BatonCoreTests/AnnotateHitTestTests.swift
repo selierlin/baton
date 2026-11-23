@@ -53,6 +53,22 @@ final class AnnotateHitTestTests: XCTestCase {
         XCTAssertFalse(text.contains(CGPoint(x: 10 + size.width + 40, y: 10), tolerance: 2))
     }
 
+    func testWrappedTextGrowsAndStaysHittableOnLaterLines() {
+        let string = "这是一段很长很长的文字，用来验证折行之后下面几行也能点中"
+        let single = Annotation(kind: .text(origin: CGPoint(x: 10, y: 10), string: string),
+                                style: style, tool: .text)
+        let wrapped = Annotation(kind: .text(origin: CGPoint(x: 10, y: 10), string: string),
+                                 style: style, tool: .text, textWrapWidth: 160)
+        XCTAssertGreaterThan(wrapped.bounds.height, single.bounds.height * 1.5,
+                             "折行后应该比单行高")
+        XCTAssertLessThanOrEqual(wrapped.bounds.width, 160 + style.lineWidth * 3,
+                                 "折行后不该超过给定宽度")
+
+        let size = AnnotateRenderer.textSize(string, style: style, wrapWidth: 160)
+        XCTAssertTrue(wrapped.contains(CGPoint(x: 14, y: 10 + size.height - 6), tolerance: 2),
+                      "最后一行也要能命中")
+    }
+
     func testResizeHandlesMatchCapability() {
         let text = Annotation(kind: .text(origin: .zero, string: "a"), style: style)
         XCTAssertFalse(text.supportsResize)

@@ -3,7 +3,7 @@ import CoreGraphics
 
 /// 标注画布。视图坐标 = 图片坐标 ÷ 缩放比，`isFlipped` 让两者同为左上原点。
 @MainActor
-public final class AnnotateCanvasView: NSView {
+public final class AnnotateCanvasView: NSView, NSTextFieldDelegate {
     /// 底图。调整选区时会换成新裁剪的图，所以不是 let。
     public var baseImage: CGImage {
         didSet { needsDisplay = true }
@@ -106,9 +106,23 @@ public final class AnnotateCanvasView: NSView {
     /// 当前该显示的光标。只读态恒为箭头——事件已经不归画布，形状也不该归它。
     var currentCursor: NSCursor {
         guard interactive else { return .arrow }
-        if hoveredID != nil { return .openHand }
+        if let hovered = hoveredAnnotation, canDrag(hovered) { return .openHand }
         if adjustableSelection, let anchor = hoveredAnchor() { return anchor.cursor }
         return tool == .text || tool == .labelText ? .iBeam : .crosshair
+    }
+
+    /// 当前工具下悬停的这个图元能不能直接拖动。
+    ///
+    /// 绘图工具从没选中的图元上起笔是「画新图元」，不是拖它（那样会吞掉在旧图元上
+    /// 继续画的操作），所以只有已选中的才给抓手；文字工具没有拖拽绘制的语义，
+    /// 压到文字上就是拖动。
+    private func canDrag(_ annotation: Annotation) -> Bool {
+        if tool == .select || annotation.id == document.selection { return true }
+        guard tool == .text || tool == .labelText else { return false }
+        switch annotation.kind {
+        case .text, .labelText: return true
+        default: return false
+        }
     }
 
     /// 鼠标现在压着哪个选区手柄。取当前光标位置反查，供光标形状用。
@@ -148,9 +162,14 @@ public final class AnnotateCanvasView: NSView {
         let scale = bounds.width / CGFloat(baseImage.width)
         let imageSize = CGSize(width: baseImage.width, height: baseImage.height)
 
+        // 正在编辑的那条文字不画：输入框里已经有一份，两份叠在一起就是重影
+        let visible = editingID.map { id in
+            document.annotations.filter { $0.id != id }
+        } ?? document.annotations
+
         context.saveGState()
         context.scaleBy(x: scale, y: scale)
-        AnnotateRenderer.draw(document.annotations, in: context, imageSize: imageSize,
+        AnnotateRenderer.draw(visible, in: context, imageSize: imageSize,
                               mosaicSource: baseImage)
         if let draft {
             AnnotateRenderer.draw(draft, in: context, imageSize: imageSize, mosaicSource: baseImage)
@@ -158,10 +177,11 @@ public final class AnnotateCanvasView: NSView {
         context.restoreGState()
 
         // 悬停：淡一点，告诉用户这里可以点
-        if let hovered = hoveredAnnotation, hovered.id != document.selection {
+        if let hovered = hoveredAnnotation, hovered.id != document.selection,
+           hovered.id != editingID {
             drawChrome(hovered, scale: scale, selected: false, context: context)
         }
-        if let selected = document.selectedAnnotation {
+        if let selected = document.selectedAnnotation, selected.id != editingID {
             drawChrome(selected, scale: scale, selected: true, context: context)
             drawHandles(for: selected, scale: scale, context: context)
         }
@@ -263,11 +283,25 @@ public final class AnnotateCanvasView: NSView {
                 onChange?()
             }
 
-        case .text:
-            beginTextEditing(at: point, imagePoint: imagePoint)
-
-        case .labelText:
-            beginTextEditing(at: point, imagePoint: imagePoint, kind: .label)
+        case .text, .labelText:
+            // 压着已有文字：和选择工具同一套（单击选中、拖动移动、双击编辑）。
+            // 文字工具没有「拖拽画新图元」的语义，之前在这里直接开新输入框，
+            // 结果文字拖不动、还叠了个看不见的空框。
+            if let annotation = textAnnotation(at: imagePoint) {
+                if event.clickCount == 2 {
+                    startEditing(annotation)
+                    return
+                }
+                document.select(annotation.id)
+                document.beginTransaction()
+                movingOriginal = annotation
+                movingStart = imagePoint
+                needsDisplay = true
+                onChange?()
+                return
+            }
+            beginTextEditing(at: point, imagePoint: imagePoint,
+                             kind: tool == .labelText ? .label : .plain)
 
         case .counter:
             let number = counterNumberOverride ?? document.nextCounterNumber
@@ -625,6 +659,9 @@ public final class AnnotateCanvasView: NSView {
     private var pendingTextKind: TextKind = .plain
     private var pendingTextStyle: AnnotateStyle?
 
+    /// 普通文字的默认折行宽度（视图点）。
+    private static let defaultTextWrapWidth: CGFloat = 240
+
     private func beginTextEditing(at point: CGPoint, imagePoint: CGPoint,
                                   kind: TextKind = .plain,
                                   initial: String = "",
@@ -634,28 +671,74 @@ public final class AnnotateCanvasView: NSView {
         pendingTextStyle = existing?.style
         editingID = existing?.id
         let textStyle = existing?.style ?? style
+        // 普通文字支持折行：编辑框宽度和最终渲染的折行宽度必须是同一个值，
+        // 否则输入时看着折行、落笔后又被排成一长条。
+        let wrapWidth: CGFloat? = kind == .plain
+            ? (existing?.textWrapWidth ?? Self.defaultTextWrapWidth * pixelScale)
+            : nil
+        let width = (wrapWidth ?? Self.defaultTextWrapWidth * pixelScale) / pixelScale
+        let fontSize = textStyle.fontSize / pixelScale
+        let lineHeight = fontSize * 1.4
         let field = NSTextField(frame: NSRect(x: point.x, y: point.y,
-                                              width: 240,
-                                              height: textStyle.fontSize / pixelScale * 1.4))
+                                              width: width, height: lineHeight))
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = NSFont.systemFont(ofSize: textStyle.fontSize / pixelScale, weight: .bold)
+        // 和最终渲染共用字体，否则同样的宽度折出来的位置会差字
+        field.font = NSFont(name: textStyle.fontName, size: fontSize)
+            ?? NSFont.systemFont(ofSize: fontSize, weight: .bold)
         field.textColor = NSColor(cgColor: textStyle.color.cgColor) ?? .systemRed
-        field.placeholderString = kind == .label ? "说明..." : "输入文字，回车确认"
         field.stringValue = initial
+        if kind == .plain {
+            field.usesSingleLineMode = false
+            field.maximumNumberOfLines = 0
+            field.cell?.wraps = true
+            field.cell?.isScrollable = false
+            field.lineBreakMode = .byWordWrapping
+            field.placeholderString = "输入文字，回车确认，⇧回车换行"
+            field.delegate = self
+        } else {
+            field.usesSingleLineMode = true
+            field.maximumNumberOfLines = 1
+            field.lineBreakMode = .byClipping
+            field.placeholderString = "说明..."
+        }
         field.target = self
         field.action = #selector(commitText(_:))
         field.identifier = NSUserInterfaceItemIdentifier("\(imagePoint.x),\(imagePoint.y)")
         addSubview(field)
         textField = field
-        // 已有文字从墨迹顶端回推输入框位置：直接把框摆在 origin 上，
-        // 框里的字会比落笔后的低半个行高，一进编辑就跳一下。
-        if existing != nil {
+        if kind == .plain {
+            // 渲染时文字从 origin + lineWidth/2 排起，编辑框跟着挪同样的距离，
+            // 输入的字和落笔后的位置才对得上
+            let inset = textStyle.lineWidth / (2 * pixelScale)
+            field.frame.origin = CGPoint(x: point.x + inset, y: point.y + inset)
+            resizeTextEditor(field)
+        } else if existing != nil {
+            // 已有文字从墨迹顶端回推输入框位置：直接把框摆在 origin 上，
+            // 框里的字会比落笔后的低半个行高，一进编辑就跳一下。
             field.frame.origin.y -= inkTopOffset(kind: kind, style: textStyle)
         }
         window?.makeFirstResponder(field)
         field.currentEditor()?.selectAll(nil)
+    }
+
+    /// 输入框跟着内容长高（画布是 y 向下，顶边固定、往下长）。
+    ///
+    /// 必须从 field editor 取当前文字：编辑过程中新打的字还在 NSTextView 里，
+    /// `cell.cellSize` 读的是 cell 的旧内容，永远只算出一行高，输入框就不会长高。
+    private func resizeTextEditor(_ field: NSTextField) {
+        let editor = field.currentEditor() as? NSTextView
+        let text = editor?.string ?? field.stringValue
+        let font = field.font ?? .systemFont(ofSize: 14)
+        let width = field.frame.width
+        let fit = (text as NSString).boundingRect(
+            with: NSSize(width: width, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font])
+        let height = max(ceil(fit.height) + 4, font.pointSize * 1.4)
+        guard abs(field.frame.height - height) > 0.5 else { return }
+        field.frame.size.height = height
     }
 
     /// 输入框里文字的墨迹顶端，相对输入框顶边的偏移（视图点）。
@@ -690,6 +773,16 @@ public final class AnnotateCanvasView: NSView {
         }
     }
 
+    /// 鼠标压着的文字图元（普通文字 / 标签文字），没压着返回 nil。
+    private func textAnnotation(at point: CGPoint) -> Annotation? {
+        guard let id = document.hitTest(point, tolerance: 6 * pixelScale),
+              let annotation = document.annotations.first(where: { $0.id == id }) else { return nil }
+        switch annotation.kind {
+        case .text, .labelText: return annotation
+        default: return nil
+        }
+    }
+
     private func handleHit(at point: CGPoint, annotation: Annotation) -> SelectionHandle? {
         for handle in annotation.editableHandles {
             let image = annotation.handlePoint(handle)
@@ -711,12 +804,17 @@ public final class AnnotateCanvasView: NSView {
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let usedStyle = pendingTextStyle ?? style
         let kind = pendingTextKind
-        // 落笔位置按「输入框里那行字的墨迹顶端」算，而不是框的顶边：
-        // 两者差半个行高，直接用框的坐标会让文字往下跳。
-        let origin = CGPoint(
-            x: field.frame.minX * pixelScale,
-            y: (field.frame.minY + inkTopOffset(kind: kind, style: usedStyle)) * pixelScale
-        )
+        // 多行文字的编辑框已经按 lineWidth/2 内缩过，落笔位置要原样减回去；
+        // 单行标签按「输入框里那行字的墨迹顶端」算，两者差半个行高。
+        let origin: CGPoint
+        if kind == .plain {
+            let inset = usedStyle.lineWidth / (2 * pixelScale)
+            origin = CGPoint(x: (field.frame.minX - inset) * pixelScale,
+                             y: (field.frame.minY - inset) * pixelScale)
+        } else {
+            origin = CGPoint(x: field.frame.minX * pixelScale,
+                             y: (field.frame.minY + inkTopOffset(kind: kind, style: usedStyle)) * pixelScale)
+        }
         field.removeFromSuperview()
         textField = nil
         window?.makeFirstResponder(self)
@@ -727,7 +825,11 @@ public final class AnnotateCanvasView: NSView {
             if text.isEmpty {
                 document.remove(id: id)
             } else {
-                document.updateText(id: id, string: text)
+                // 旧版本存下来的文字没有折行宽度，编辑一次就补上，
+                // 否则改完字又会被排回一长条
+                document.updateText(id: id, string: text,
+                                    textWrapWidth: kind == .plain
+                                        ? (Self.defaultTextWrapWidth * pixelScale) : nil)
             }
             needsDisplay = true
             onChange?()
@@ -739,7 +841,8 @@ public final class AnnotateCanvasView: NSView {
         switch pendingTextKind {
         case .plain:
             annotation = Annotation(kind: .text(origin: origin, string: text),
-                                    style: usedStyle, tool: .text)
+                                    style: usedStyle, tool: .text,
+                                    textWrapWidth: Self.defaultTextWrapWidth * pixelScale)
         case .label:
             annotation = Annotation(kind: .labelText(origin: origin, string: text),
                                     style: usedStyle, tool: .labelText)
@@ -911,4 +1014,24 @@ public final class AnnotateCanvasView: NSView {
 
 extension AnnotateDocument {
     // 撤销栈操作在模型里，画布只负责转发
+}
+
+extension AnnotateCanvasView {
+    /// 多行编辑：内容变长就跟着长高，否则后面的行会被输入框卷走。
+    public func controlTextDidChange(_ obj: Notification) {
+        // 不认 `obj.object`：不同输入法/编辑路径下它可能是 field editor 而不是 control
+        guard pendingTextKind == .plain, let field = textField else { return }
+        resizeTextEditor(field)
+    }
+
+    /// 回车确认；⇧/⌥ + 回车换行（只对多行文字生效，标签仍是单行）。
+    public func control(_ control: NSControl, textView: NSTextView,
+                        doCommandBy commandSelector: Selector) -> Bool {
+        guard control === textField, pendingTextKind == .plain,
+              commandSelector == #selector(NSResponder.insertNewline(_:)) else { return false }
+        let flags = NSApp.currentEvent?.modifierFlags ?? []
+        guard !flags.contains(.shift), !flags.contains(.option) else { return false }
+        commitPendingText()
+        return true
+    }
 }

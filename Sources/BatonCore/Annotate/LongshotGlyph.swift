@@ -33,6 +33,7 @@ enum LongshotGlyph {
     case video
     case more
     case cancel
+    case checkmark
     case pin
     case open
     case download
@@ -94,7 +95,7 @@ enum LongshotGlyph {
         case .pin: return "bar_pin"
         case .open: return "bar_open"
         case .download: return "bar_download"
-        case .scrollcut, .video, .more, .cancel, .copy, .selector: return nil
+        case .scrollcut, .video, .more, .cancel, .checkmark, .copy, .selector: return nil
         }
     }
 
@@ -373,6 +374,16 @@ enum LongshotGlyph {
             path.line(to: NSPoint(x: 3.9, y: 14.1))
             path.lineWidth = 2.4
             path.lineCapStyle = .round
+            path.stroke()
+
+        case .checkmark:
+            let path = NSBezierPath()
+            path.move(to: NSPoint(x: 3.6, y: 8.6))
+            path.line(to: NSPoint(x: 7.2, y: 4.8))
+            path.line(to: NSPoint(x: 14.4, y: 13.2))
+            path.lineWidth = 2.4
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
             path.stroke()
 
         case .pin:

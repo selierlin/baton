@@ -299,7 +299,7 @@ final class AnnotateBarView: NSView {
             addExternal(.scroll, glyph: .scrollcut, tooltip: "长截图 (⌥⌘L)")
             addExternal(.ocr, glyph: .ocr, tooltip: "识别文字 (⇧⌘O)")
             addMore()
-            addCommand(.cancel, glyph: .cancel, tooltip: "取消 (Esc)", red: true)
+            addCommand(.cancel, glyph: .cancel, tooltip: "取消 (Esc)", tint: .systemRed)
             addCommand(.pin, glyph: .pin, tooltip: "贴图 (P)", command: .pin)
             addCommand(.save, glyph: .download, tooltip: "存储 (⌘S)", command: .save)
             addCommand(.copy, glyph: .copy, tooltip: "复制 (↩)", command: .copy)
@@ -308,7 +308,7 @@ final class AnnotateBarView: NSView {
             addCommand(.redo, glyph: .redo, tooltip: "重做 (⇧⌘Z)")
             addCommand(.save, glyph: .download, tooltip: "保存到本地 (⌘D)", command: .save)
             addCommand(.copy, glyph: .copy, tooltip: "复制 (↩)", command: .copy)
-            addCommand(.cancel, glyph: .cancel, tooltip: "完成编辑 (Esc)", red: true)
+            addCommand(.cancel, glyph: .checkmark, tooltip: "完成编辑 (Esc)", tint: .systemGreen)
         }
     }
 
@@ -328,13 +328,13 @@ final class AnnotateBarView: NSView {
     private func addCommand(_ key: AnnotateCommand,
                             glyph: LongshotGlyph,
                             tooltip: String,
-                            red: Bool = false,
+                            tint: NSColor? = nil,
                             command: AnnotateCommand? = nil) {
         let button = BarItemButton(glyph: glyph)
         button.target = self
         button.action = #selector(runCommand(_:))
         button.toolTip = tooltip
-        button.isRed = red
+        button.tint = tint
         commandButtons[key] = button
         button.command = command ?? key
         add(button, width: Self.itemSize)
@@ -475,7 +475,8 @@ final class BarItemButton: NSButton {
     var isActive = false {
         didSet { refreshImage() }
     }
-    var isRed = false {
+    /// 非默认图标色：取消用红、完成用绿。
+    var tint: NSColor? {
         didSet { refreshImage() }
     }
     var command: AnnotateCommand?
@@ -508,8 +509,8 @@ final class BarItemButton: NSButton {
         let color: NSColor
         if !isEnabled {
             color = AnnotateBarView.iconColor.withAlphaComponent(0.3)
-        } else if isRed {
-            color = .systemRed
+        } else if let tint {
+            color = tint
         } else if isActive {
             // Longshot 的当前工具不垫底，直接把图标染成蓝色
             color = BarPalette.accent

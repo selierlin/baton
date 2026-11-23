@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import CoreImage
 import CoreText
@@ -12,12 +13,28 @@ public enum AnnotateRenderer {
         CTFontCreateWithName(style.fontName as CFString, style.fontSize, nil)
     }
 
-    public static func textSize(_ string: String, style: AnnotateStyle) -> CGSize {
+    public static func textSize(_ string: String, style: AnnotateStyle,
+                                wrapWidth: CGFloat? = nil) -> CGSize {
         guard !string.isEmpty else { return .zero }
+        if let wrapWidth, wrapWidth > 0 {
+            let fit = wrappedSize(string, style: style, wrapWidth: wrapWidth)
+            return CGSize(width: ceil(min(fit.width, wrapWidth)) + style.lineWidth,
+                          height: ceil(fit.height) + style.lineWidth)
+        }
         let line = CTLineCreateWithAttributedString(attributed(string, style: style))
         let bounds = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
         return CGSize(width: ceil(bounds.width) + style.lineWidth,
                       height: ceil(bounds.height) + style.lineWidth)
+    }
+
+    /// 折行后的内容尺寸（不含线宽余量）。按 `wrapWidth` 排，返回实际占用的宽高。
+    static func wrappedSize(_ string: String, style: AnnotateStyle,
+                            wrapWidth: CGFloat) -> CGSize {
+        let framesetter = CTFramesetterCreateWithAttributedString(
+            wrappedAttributed(string, style: style))
+        return CTFramesetterSuggestFrameSizeWithConstraints(
+            framesetter, CFRange(), nil,
+            CGSize(width: wrapWidth, height: .greatestFiniteMagnitude), nil)
     }
 
     public static func counterRadius(style: AnnotateStyle) -> CGFloat {
@@ -32,6 +49,23 @@ public enum AnnotateRenderer {
             .font: font(style: style),
             .foregroundColor: color,
         ])
+    }
+
+    /// 折行排版的属性串：行高显式对齐 AppKit 文本视图的自然行高。
+    ///
+    /// CoreText 的 framesetter 自己算的行距和 NSTextView 不一致（实测每行差 2–3pt），
+    /// 编辑时看到的多行文字会比落笔后更密。把行高钉成同一个值，两边才对得上。
+    private static func wrappedAttributed(_ string: String, style: AnnotateStyle) -> NSAttributedString {
+        let mutable = NSMutableAttributedString(attributedString: attributed(string, style: style))
+        let nsFont = NSFont(name: style.fontName, size: style.fontSize)
+            ?? NSFont.systemFont(ofSize: style.fontSize)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byWordWrapping
+        paragraph.minimumLineHeight = nsFont.ascender - nsFont.descender + nsFont.leading
+        paragraph.maximumLineHeight = paragraph.minimumLineHeight
+        mutable.addAttribute(.paragraphStyle, value: paragraph,
+                             range: NSRange(location: 0, length: mutable.length))
+        return mutable
     }
 
     /// 轮廓在给定 y 上的半宽。profile 按 y 递增排好，段内线性插值。
@@ -150,7 +184,8 @@ public enum AnnotateRenderer {
             context.restoreGState()
 
         case .text(let origin, let string):
-            drawText(context, string: string, origin: origin, style: annotation.style)
+            drawText(context, string: string, origin: origin, style: annotation.style,
+                     wrapWidth: annotation.textWrapWidth)
 
         case .labelText(let origin, let string):
             drawLabelText(context, string: string, origin: origin, style: annotation.style)
@@ -368,11 +403,39 @@ public enum AnnotateRenderer {
 
     /// 普通文字：左上角对齐，占 textSize 那么大的框。
     private static func drawText(_ context: CGContext, string: String,
-                                 origin: CGPoint, style: AnnotateStyle) {
+                                 origin: CGPoint, style: AnnotateStyle,
+                                 wrapWidth: CGFloat?) {
         guard !string.isEmpty else { return }
+        if let wrapWidth, wrapWidth > 0 {
+            drawWrappedText(context, string: string, origin: origin,
+                            style: style, wrapWidth: wrapWidth)
+            return
+        }
         let line = CTLineCreateWithAttributedString(attributed(string, style: style))
         let ink = CGRect(origin: origin, size: textSize(string, style: style))
         drawLine(line, ink: ink, color: style.color.cgColor, context: context)
+    }
+
+    /// 折行文字：按 `wrapWidth` 排，左上角对齐。
+    ///
+    /// 这里必须用 `wrapWidth` 本身当排版宽度（不是 `textSize` 里更窄的实际内容宽），
+    /// 否则短一截的内容会按更窄的框重排，折行位置和编辑框对不上。
+    private static func drawWrappedText(_ context: CGContext, string: String,
+                                        origin: CGPoint, style: AnnotateStyle,
+                                        wrapWidth: CGFloat) {
+        let padding = style.lineWidth / 2
+        let height = max(textSize(string, style: style, wrapWidth: wrapWidth).height - style.lineWidth, 1)
+        let framesetter = CTFramesetterCreateWithAttributedString(
+            wrappedAttributed(string, style: style))
+
+        context.saveGState()
+        // 上下文是 y 向下：挪到内容左上角并翻成 y 向上，CoreText 才能排版
+        context.translateBy(x: origin.x + padding, y: origin.y + padding + height)
+        context.scaleBy(x: 1, y: -1)
+        let path = CGPath(rect: CGRect(x: 0, y: 0, width: wrapWidth, height: height), transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(), path, nil)
+        CTFrameDraw(frame, context)
+        context.restoreGState()
     }
 
     private static func fillChip(_ context: CGContext, rect: CGRect,

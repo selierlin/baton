@@ -386,12 +386,20 @@ public struct Annotation: Identifiable, Codable, Sendable, Equatable {
     public var style: AnnotateStyle
     /// 产生这条标注的工具。选中后属性条靠它切到对应面板。
     public var tool: AnnotateTool?
+    /// 普通文字的折行宽度（图片像素）。nil 表示不折行（旧数据与标签文字都走这条路）。
+    ///
+    /// 编辑框和最终绘制必须用同一个宽度折行，否则输入时看着是两行、
+    /// 落笔后又会被排成一长条。宽度存进模型而不是每次按画布算，
+    /// 是为了导出、贴图重采样时折行位置保持不变。
+    public var textWrapWidth: CGFloat?
 
-    public init(id: UUID = UUID(), kind: Kind, style: AnnotateStyle, tool: AnnotateTool? = nil) {
+    public init(id: UUID = UUID(), kind: Kind, style: AnnotateStyle, tool: AnnotateTool? = nil,
+                textWrapWidth: CGFloat? = nil) {
         self.id = id
         self.kind = kind
         self.style = style
         self.tool = tool
+        self.textWrapWidth = textWrapWidth
     }
 
     /// 外接矩形，含线宽余量——命中测试和重绘区域都靠它。
@@ -417,7 +425,10 @@ public struct Annotation: Identifiable, Codable, Sendable, Equatable {
                 rect = rect.union(CGRect(origin: point, size: .zero))
             }
             return rect.insetBy(dx: -pad * 3, dy: -pad * 3)
-        case .text(let origin, let string), .labelText(let origin, let string):
+        case .text(let origin, let string):
+            let size = AnnotateRenderer.textSize(string, style: style, wrapWidth: textWrapWidth)
+            return CGRect(origin: origin, size: size).insetBy(dx: -pad, dy: -pad)
+        case .labelText(let origin, let string):
             let size = AnnotateRenderer.textSize(string, style: style)
             return CGRect(origin: origin, size: size).insetBy(dx: -pad, dy: -pad)
         case .counter(let center, _):
@@ -547,7 +558,11 @@ public struct Annotation: Identifiable, Codable, Sendable, Equatable {
             if ellipse { return Self.hitsEllipse(rect, point: point, slack: slack) }
             return rect.insetBy(dx: -slack, dy: -slack).contains(point)
 
-        case .text(let origin, let string), .labelText(let origin, let string):
+        case .text(let origin, let string):
+            let size = AnnotateRenderer.textSize(string, style: style, wrapWidth: textWrapWidth)
+            return CGRect(origin: origin, size: size)
+                .insetBy(dx: -slack, dy: -slack).contains(point)
+        case .labelText(let origin, let string):
             let size = AnnotateRenderer.textSize(string, style: style)
             return CGRect(origin: origin, size: size)
                 .insetBy(dx: -slack, dy: -slack).contains(point)
@@ -720,12 +735,13 @@ public final class AnnotateDocument {
     }
 
     @discardableResult
-    public func updateText(id: UUID, string: String) -> Bool {
+    public func updateText(id: UUID, string: String, textWrapWidth: CGFloat? = nil) -> Bool {
         guard let index = annotations.firstIndex(where: { $0.id == id }) else { return false }
         switch annotations[index].kind {
         case .text(let origin, _):
             checkpoint()
             annotations[index].kind = .text(origin: origin, string: string)
+            if let textWrapWidth { annotations[index].textWrapWidth = textWrapWidth }
             return true
         case .labelText(let origin, _):
             checkpoint()

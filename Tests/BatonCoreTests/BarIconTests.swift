@@ -76,8 +76,8 @@ final class BarIconTests: XCTestCase {
 
     /// Baton 独有的工具没有原厂资源，必须继续走手绘而不是画成空白。
     func testBatonOnlyGlyphsStayHandDrawn() {
-        for glyph in [LongshotGlyph.scrollcut, .video, .more, .cancel, .copy, .selector,
-                      .flatArrow, .pencil] {
+        for glyph in [LongshotGlyph.scrollcut, .video, .more, .cancel, .checkmark, .copy,
+                      .selector, .flatArrow, .pencil] {
             XCTAssertNil(glyph.assetName, "\(glyph) 不该映射到 Longshot 资源")
             let image = glyph.image(size: 18, color: .black)
             XCTAssertEqual(image.size, NSSize(width: 18, height: 18))
