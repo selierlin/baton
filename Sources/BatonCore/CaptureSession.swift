@@ -154,9 +154,27 @@ public final class CaptureSession {
             }
         }
 
-        // 先立窗、后抓帧：窗口用的是 `NSScreen` 当场就有的几何，图没到之前窗口全透明，
-        // 屏幕上看起来还是原样。以前是先抓完才建窗，那几十毫秒里屏幕上什么都不动，
-        // 用户已经开始拖了 —— 拖拽落在别的 App 上，框完等于没框。
+        // 先抓帧、后立窗：下拉菜单、popup、tooltip 这类临时 UI 在 App 失去激活时
+        // 会被系统或应用自己收起来。以前先立窗再抓，抓到的已经是收起来的画面；
+        // 现在趁原 App 还正常显示先抓一帧，再叠覆盖层。代价是热键到能接住拖拽
+        // 多等一次抓帧（并发抓，单屏约 11ms），用户基本察觉不到。
+        let capturedAt = Date()
+        do {
+            frames = try await ScreenCapturer.captureAll(keepingPins: pinWindowIDs)
+        } catch CaptureFailure.screenRecordingDenied {
+            return .failed("缺少屏幕录制权限")
+        } catch {
+            return .failed(String(describing: error))
+        }
+        // 诊断用：人为把抓帧拖慢，验证「热键按下就开拖」的接管路径
+        if let delay = ProcessInfo.processInfo.environment["BATON_SLOW_CAPTURE_MS"].flatMap(Int.init),
+           delay > 0 {
+            try? await Task.sleep(for: .milliseconds(delay))
+        }
+        // 抓帧耗时 = 「按了热键，屏幕上却什么都没变」的那段空白，多屏时尤其明显
+        ActionLog.action("capture.frames",
+                         "ms=\(Int(Date().timeIntervalSince(capturedAt) * 1000)) displays=\(frames.count)")
+
         let presentation = makePresentation(intent: intent, action: action)
         if let presentation, case .fixed(let rect) = intent,
            action == .edit,
@@ -174,24 +192,6 @@ public final class CaptureSession {
                             keepsSelection: presentation.keeps)
         }
 
-        let capturedAt = Date()
-        do {
-            frames = try await ScreenCapturer.captureAll(keepingPins: pinWindowIDs)
-        } catch CaptureFailure.screenRecordingDenied {
-            overlay.dismiss()
-            return .failed("缺少屏幕录制权限")
-        } catch {
-            overlay.dismiss()
-            return .failed(String(describing: error))
-        }
-        // 诊断用：人为把抓帧拖慢，验证「热键按下就开拖」的接管路径
-        if let delay = ProcessInfo.processInfo.environment["BATON_SLOW_CAPTURE_MS"].flatMap(Int.init),
-           delay > 0 {
-            try? await Task.sleep(for: .milliseconds(delay))
-        }
-        // 抓帧耗时 = 「按了热键，屏幕上却什么都没变」的那段空白，多屏时尤其明显
-        ActionLog.action("capture.frames",
-                         "ms=\(Int(Date().timeIntervalSince(capturedAt) * 1000)) displays=\(frames.count)")
         // 冻结帧到位：上屏 + 压暗
         overlay.fill(frames)
 
