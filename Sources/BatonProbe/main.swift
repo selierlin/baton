@@ -14,6 +14,15 @@ setvbuf(stdout, nil, _IONBF, 0)
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 
+if CommandLine.arguments.contains("menubar") {
+    Task { @MainActor in
+        await MenuBarTest.run()
+        NSApp.terminate(nil)
+    }
+    app.run()
+    exit(0)
+}
+
 let version = ProcessInfo.processInfo.operatingSystemVersion
 print("macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)")
 

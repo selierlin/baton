@@ -330,7 +330,7 @@ final class PinWindowController: NSObject, NSWindowDelegate {
     private var view: PinView?
     private var annotator: PinAnnotator?
     private var zoom: CGFloat = 1
-    /// 贴图创建（或从库里恢复）时的倍率。R 从缩略图还原回这里。
+    /// 贴图创建（或从库里恢复）时的倍率。R 的「原样」固定是它，手动缩放不改。
     private var baseZoom: CGFloat = 1
     /// 是否处于缩略图模式。
     private var isThumbnailMode = false
@@ -817,12 +817,15 @@ final class PinWindowController: NSObject, NSWindowDelegate {
     /// 按「当前值的 10%」加减做不到这点——放大到 1.331 之后连减三次是 0.970，
     /// 来回几次就漂到别的倍率上，用户只会觉得键位不听话。
     private func changeZoom(byRatio ratio: CGFloat) {
-        applyZoom(zoom * ratio, remember: true)
+        // 缩略态里按 `=` / `-`：和滚轮一样先退回原样倍率再叠这一格，
+        // 不然是在 0.2 的缩略倍率上乘 1.1，怎么按都还是一家缩略图。
+        let from = isThumbnailMode ? baseZoom : zoom
+        applyZoom(from * ratio, remember: true)
     }
 
     /// - Parameters:
-    ///   - remember: 这次缩放要不要成为新的「原样」（R 从缩略图还原的目标）。
-    ///     手动缩放传 true；缩略图自己的进出传 false，否则目标倍率会被缩略倍率顶掉。
+    ///   - remember: 是否算手动缩放：手动缩放会退出缩略态；不改变 `baseZoom`
+    ///     （R 的「原样」固定是贴图那一刻的尺寸）。
     ///   - screenAnchor: 屏幕坐标里的锚点，缩放时这一点不动。默认窗口中心。
     ///     要锚在指针上的调用方得自己先换算好再传进来——窗口一变，
     ///     窗口内坐标就不再指向同一个点了。
@@ -835,9 +838,10 @@ final class PinWindowController: NSObject, NSWindowDelegate {
         let previous = zoom
         zoom = next
         if remember {
-            // 手动改尺寸就是退出缩略态，边框跟着回到细的
+            // 手动改尺寸就是退出缩略态，边框跟着回到细的。
+            // baseZoom 不改：R 的「原样」固定是贴图那一刻的尺寸，
+            // 手动放大/缩小只是当前尺寸，不替换原样。
             if isThumbnailMode { setThumbnailMode(false) }
-            baseZoom = next
         }
 
         let anchor = screenAnchor ?? CGPoint(x: window.frame.midX, y: window.frame.midY)

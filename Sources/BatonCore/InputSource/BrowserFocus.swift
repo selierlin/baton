@@ -185,7 +185,7 @@ public enum BrowserContextReader {
         }
 
         guard let raw = addressBarValue(window), !raw.isEmpty else { return nil }
-        let host = SiteRuleMatcher.normalizeHost(raw)
+        let host = InputSourceHostNormalizer.normalize(raw)
         if !title.isEmpty {
             hostCacheLock.withLock { $0 = HostCache(pid: pid, title: title, host: host) }
         }

@@ -11,6 +11,10 @@ import Foundation
 /// 非 CJKV 源，然后模拟系统的「选择上一个输入法」快捷键。快捷键走的是系统自己的
 /// 切换路径，能把输入上下文真正带过去。macOS 15 上这是它默认的修复策略。
 enum CJKVFix {
+    /// 合成事件的标记。修饰键监听（P2）看到这个值要忽略，
+    /// 否则修复发出去的 Command 轻敲会被当成用户按了快捷键。
+    static let syntheticUserData: Int64 = 0x4241544F4E43564B // "BATONCVK"
+
     struct Shortcut {
         let keyCode: CGKeyCode
         let flags: CGEventFlags
@@ -45,6 +49,8 @@ enum CJKVFix {
         }
         down.flags = shortcut.flags
         up.flags = shortcut.flags
+        down.setIntegerValueField(.eventSourceUserData, value: syntheticUserData)
+        up.setIntegerValueField(.eventSourceUserData, value: syntheticUserData)
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
 
@@ -54,6 +60,8 @@ enum CJKVFix {
                let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: cmd, keyDown: false) {
                 cmdDown.flags = .maskCommand
                 cmdUp.flags = []
+                cmdDown.setIntegerValueField(.eventSourceUserData, value: syntheticUserData)
+                cmdUp.setIntegerValueField(.eventSourceUserData, value: syntheticUserData)
                 cmdDown.post(tap: .cghidEventTap)
                 cmdUp.post(tap: .cghidEventTap)
             }

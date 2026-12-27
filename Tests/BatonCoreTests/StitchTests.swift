@@ -50,4 +50,67 @@ final class StitchTests: XCTestCase {
         let match = FrameStitcher.verticalOffset(previous: previous, current: current)
         XCTAssertEqual(match?.offset, 48)
     }
+
+    /// 页面底部是纯色空白时，模板要自动往上挪到有纹理的区域。
+    func testFlatBottomBandFallsBackToTexturedTemplate() {
+        let width = 40
+        let height = 400
+        let shift = 120
+        var previous = [UInt8](repeating: 0, count: width * height)
+        // 上一帧底部 100 行纯色
+        for y in 0..<height {
+            for x in 0..<width {
+                if y < 300 {
+                    var seed = UInt32(truncatingIfNeeded: y &* 2654435761)
+                    seed ^= UInt32(x) &* 2246822519
+                    previous[y * width + x] = UInt8((seed >> 13) & 0xFF)
+                } else {
+                    previous[y * width + x] = 200
+                }
+            }
+        }
+        var current = [UInt8](repeating: 0, count: width * height)
+        for y in 0..<height {
+            for x in 0..<width {
+                let pageRow = y + shift
+                if pageRow < 300 {
+                    var seed = UInt32(truncatingIfNeeded: pageRow &* 2654435761)
+                    seed ^= UInt32(x) &* 2246822519
+                    current[y * width + x] = UInt8((seed >> 13) & 0xFF)
+                } else if pageRow < 400 {
+                    current[y * width + x] = 200
+                } else {
+                    var seed = UInt32(truncatingIfNeeded: pageRow &* 40503)
+                    seed ^= UInt32(x) &* 2246822519
+                    current[y * width + x] = UInt8((seed >> 13) & 0xFF)
+                }
+            }
+        }
+        let match = FrameStitcher.verticalOffset(
+            previous: GrayFrame(pixels: previous, width: width, height: height),
+            current: GrayFrame(pixels: current, width: width, height: height)
+        )
+        XCTAssertEqual(match?.offset, shift * FrameStitcher.sampleStep)
+    }
+
+    /// 底部纯色且画面不动：必须判成 stationary，不能当成 miss 攒出断点。
+    func testStationaryWithFlatBottomIsRecognised() {
+        let width = 40
+        let height = 400
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        for y in 0..<height {
+            for x in 0..<width {
+                if y < 300 {
+                    var seed = UInt32(truncatingIfNeeded: y &* 2654435761)
+                    seed ^= UInt32(x) &* 2246822519
+                    pixels[y * width + x] = UInt8((seed >> 13) & 0xFF)
+                } else {
+                    pixels[y * width + x] = 200
+                }
+            }
+        }
+        let frame = GrayFrame(pixels: pixels, width: width, height: height)
+        XCTAssertTrue(FrameStitcher.isStationary(previous: frame, current: frame))
+        XCTAssertNil(FrameStitcher.verticalOffset(previous: frame, current: frame))
+    }
 }

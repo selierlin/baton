@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 
 /// 输入法设置页。
 ///
@@ -7,7 +8,7 @@ import AppKit
 @MainActor
 final class InputSourceSettingsPage: NSView, NSSearchFieldDelegate {
     var onChange: (() -> Void)?
-    /// 跳到「输入框规则」页。网站/App 规则放在单独一页，但入口必须留在这一页，
+    /// 跳到「网站规则」页。网站规则放在单独一页，但入口必须留在这一页，
     /// 否则用户根本不知道还有那个页面。
     var onOpenSiteRules: (() -> Void)?
 
@@ -15,8 +16,10 @@ final class InputSourceSettingsPage: NSView, NSSearchFieldDelegate {
 
     private let enabledSwitch = NSSwitch()
     private let currentLabel = NSTextField(labelWithString: "—")
-    private let delayPopup = NSPopUpButton()
     private let addressBarPopup = NSPopUpButton()
+    private let restorePopup = NSPopUpButton()
+    private let spotlightPopup = NSPopUpButton()
+    private let spotlightNote = NSTextField(labelWithString: "")
     private let memoryCountLabel = NSTextField(labelWithString: "")
     private let clearMemoryButton = NSButton(title: "清除…", target: nil, action: nil)
     private let siteRulesButton = NSButton(title: "管理…", target: nil, action: nil)
@@ -38,7 +41,6 @@ final class InputSourceSettingsPage: NSView, NSSearchFieldDelegate {
     /// 一次最多铺这么多行。装了两三百个 App，全量铺出来既慢也没人看；
     /// 搜索框才是找东西的正路。
     private static let renderLimit = 80
-    private static let delayChoices = [0, 50, 100, 200]
     private static let missingHint = "这些配置没有删掉：重新启用旧输入法就会自动恢复；不想装回来，就选个替代的迁过去。"
 
     init(service: InputSourceService?) {
@@ -65,18 +67,34 @@ final class InputSourceSettingsPage: NSView, NSSearchFieldDelegate {
         currentLabel.font = .systemFont(ofSize: 12)
         currentLabel.textColor = .secondaryLabelColor
 
-        delayPopup.addItems(withTitles: ["立即", "50 毫秒", "100 毫秒", "200 毫秒"])
-        delayPopup.font = .systemFont(ofSize: 12)
-        delayPopup.target = self
-        delayPopup.action = #selector(delayChanged)
-        delayPopup.translatesAutoresizingMaskIntoConstraints = false
-        delayPopup.widthAnchor.constraint(equalToConstant: 110).isActive = true
-
         addressBarPopup.font = .systemFont(ofSize: 12)
         addressBarPopup.target = self
         addressBarPopup.action = #selector(addressBarChanged)
         addressBarPopup.translatesAutoresizingMaskIntoConstraints = false
         addressBarPopup.widthAnchor.constraint(equalToConstant: 150).isActive = true
+
+        restorePopup.font = .systemFont(ofSize: 12)
+        restorePopup.addItem(withTitle: "总是切换至默认输入法")
+        restorePopup.lastItem?.representedObject = false
+        restorePopup.addItem(withTitle: "恢复上次使用的输入法")
+        restorePopup.lastItem?.representedObject = true
+        restorePopup.target = self
+        restorePopup.action = #selector(restoreChanged)
+        restorePopup.translatesAutoresizingMaskIntoConstraints = false
+        restorePopup.widthAnchor.constraint(equalToConstant: 190).isActive = true
+
+        spotlightPopup.font = .systemFont(ofSize: 12)
+        spotlightPopup.target = self
+        spotlightPopup.action = #selector(spotlightChanged)
+        spotlightPopup.translatesAutoresizingMaskIntoConstraints = false
+        spotlightPopup.widthAnchor.constraint(equalToConstant: 150).isActive = true
+
+        spotlightNote.font = .systemFont(ofSize: 11)
+        spotlightNote.textColor = .secondaryLabelColor
+        spotlightNote.lineBreakMode = .byTruncatingTail
+        spotlightNote.setContentCompressionResistancePriority(.required, for: .vertical)
+        spotlightNote.stringValue = "需要「辅助功能」权限才能检测 ⌘空格 打开的搜索面板。"
+        spotlightNote.isHidden = true
 
         memoryCountLabel.font = .systemFont(ofSize: 11)
         memoryCountLabel.textColor = .secondaryLabelColor
@@ -140,15 +158,19 @@ final class InputSourceSettingsPage: NSView, NSSearchFieldDelegate {
                 SettingsLayout.row("按 App 记住输入法",
                                    detail: "切到别的 App 时自动换回上次用的输入法",
                                    control: enabledSwitch),
+                SettingsLayout.row("输入法恢复策略",
+                                   detail: "关闭时每次切回固定输入法；打开则记住 App 里手动切过的输入法",
+                                   control: restorePopup),
                 SettingsLayout.row("当前输入法", control: currentLabel),
-                SettingsLayout.row("切换延迟",
-                                   detail: "切过去后等一下再换源；某些 App 会吞掉首字符，调大试试",
-                                   control: delayPopup),
                 SettingsLayout.row("浏览器地址栏",
                                    detail: "焦点进地址栏时换源，敲网址不用先经过中文候选",
                                    control: addressBarPopup),
-                SettingsLayout.row("网站与 App 输入框",
-                                   detail: "指定某个网站、某个 App 里的某个输入框用哪个输入法",
+                SettingsLayout.row("Spotlight 搜索",
+                                   detail: "⌘空格 打开的搜索框固定用哪个输入法",
+                                   control: spotlightPopup),
+                spotlightNote,
+                SettingsLayout.row("网站规则",
+                                   detail: "指定某个网站用哪个输入法",
                                    control: siteRulesButton),
                 SettingsLayout.row("输入法记忆", control: memoryRow()),
             ]),
@@ -176,21 +198,29 @@ final class InputSourceSettingsPage: NSView, NSSearchFieldDelegate {
     func reload() {
         // 打开设置页时对一次账：通知是异步的，刚装完输入法就点进来可能还没送到
         service?.refreshSourceAvailability()
+        // 用户可能刚在系统设置里授完「辅助功能」，重挂一次监听，免得要重启
+        service?.refreshWatchers()
         rebuildMissing()
 
         let enabled = service?.isEnabled ?? false
         enabledSwitch.state = enabled ? .on : .off
         currentLabel.stringValue = service?.currentSourceName ?? "—"
-        selectDelay(service?.switchDelayMs ?? 0)
-        delayPopup.isEnabled = enabled
         fillAddressBarPopup()
         addressBarPopup.isEnabled = enabled
+        restorePopup.isEnabled = enabled
+        selectRestorePopup()
+        fillSpotlightPopup()
+        spotlightPopup.isEnabled = enabled
+        // 配了源但没授权时，AX 监听根本起不来；这里说清楚，别让人以为功能坏了
+        spotlightNote.isHidden = !(enabled
+            && service?.spotlightSourceID != nil
+            && !AXIsProcessTrusted())
 
-        let memoryCount = service?.memory.count ?? 0
-        memoryCountLabel.stringValue = memoryCount == 0 ? "还没有记录" : "\(memoryCount) 个 App 记住了上次的输入法"
+        let memoryCount = service?.memoryCount ?? 0
+        memoryCountLabel.stringValue = memoryCount == 0 ? "还没有记录" : "\(memoryCount) 处记住了上次的输入法"
         clearMemoryButton.isEnabled = memoryCount > 0
 
-        let siteCount = service?.siteRules.count ?? 0
+        let siteCount = service?.browserRules.count ?? 0
         siteRulesButton.title = siteCount == 0 ? "添加…" : "\(siteCount) 条 · 管理…"
         siteRulesButton.isEnabled = enabled
 
@@ -370,41 +400,37 @@ final class InputSourceSettingsPage: NSView, NSSearchFieldDelegate {
 
     /// 地址栏基本只该用能直接打英文的源，把这类排前面，省得在一堆中文输入法里翻。
     private func fillAddressBarPopup() {
+        fillSourcePopup(addressBarPopup, selected: service?.addressBarSourceID)
+    }
+
+    private func fillSpotlightPopup() {
+        fillSourcePopup(spotlightPopup, selected: service?.spotlightSourceID)
+    }
+
+    private func fillSourcePopup(_ popup: NSPopUpButton, selected current: String?) {
         let sources = (service?.installedSources ?? []).sorted {
             if $0.isASCIICapable != $1.isASCIICapable { return $0.isASCIICapable }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
-        let current = service?.addressBarSourceID
 
-        addressBarPopup.removeAllItems()
-        addressBarPopup.addItem(withTitle: "不处理")
-        addressBarPopup.lastItem?.representedObject = nil
+        popup.removeAllItems()
+        popup.addItem(withTitle: "不处理")
+        popup.lastItem?.representedObject = nil
         for source in sources {
-            addressBarPopup.addItem(withTitle: source.name)
-            addressBarPopup.lastItem?.representedObject = source.id
+            popup.addItem(withTitle: source.name)
+            popup.lastItem?.representedObject = source.id
         }
 
         if let current,
-           let index = addressBarPopup.itemArray.firstIndex(where: { ($0.representedObject as? String) == current }) {
-            addressBarPopup.selectItem(at: index)
+           let index = popup.itemArray.firstIndex(where: { ($0.representedObject as? String) == current }) {
+            popup.selectItem(at: index)
         } else if let current {
             // 配过的源被卸载了：显式列出来，但不清掉配置——装回来还能用
-            addressBarPopup.addItem(withTitle: "已卸载：\(service?.sourceName(id: current) ?? current)")
-            addressBarPopup.lastItem?.representedObject = current
-            addressBarPopup.selectItem(at: addressBarPopup.numberOfItems - 1)
+            popup.addItem(withTitle: "已卸载：\(service?.sourceName(id: current) ?? current)")
+            popup.lastItem?.representedObject = current
+            popup.selectItem(at: popup.numberOfItems - 1)
         } else {
-            addressBarPopup.selectItem(at: 0)
-        }
-    }
-
-    private func selectDelay(_ ms: Int) {        if let index = Self.delayChoices.firstIndex(of: ms) {
-            delayPopup.selectItem(at: index)
-        } else {
-            // 手改过 JSON 的值：选最接近的档，不把用户的选择悄悄改掉
-            let nearest = Self.delayChoices.enumerated().min {
-                abs($0.element - ms) < abs($1.element - ms)
-            }?.offset ?? 0
-            delayPopup.selectItem(at: nearest)
+            popup.selectItem(at: 0)
         }
     }
 
@@ -422,11 +448,20 @@ final class InputSourceSettingsPage: NSView, NSSearchFieldDelegate {
         onChange?()
     }
 
-    @objc private func delayChanged() {
-        let index = delayPopup.indexOfSelectedItem
-        guard index >= 0, index < Self.delayChoices.count else { return }
-        guard let service, Self.delayChoices[index] != service.switchDelayMs else { return }
-        service.setSwitchDelay(Self.delayChoices[index])
+    private func selectRestorePopup() {
+        let restore = service?.restorePreviouslyUsed ?? false
+        if let index = restorePopup.itemArray.firstIndex(where: {
+            ($0.representedObject as? Bool) == restore
+        }) {
+            restorePopup.selectItem(at: index)
+        }
+    }
+
+    @objc private func restoreChanged() {
+        guard let service, let picked = restorePopup.selectedItem?.representedObject as? Bool,
+              picked != service.restorePreviouslyUsed else { return }
+        service.setRestorePreviouslyUsed(picked)
+        reload()
         onChange?()
     }
 
@@ -438,6 +473,14 @@ final class InputSourceSettingsPage: NSView, NSSearchFieldDelegate {
         onChange?()
     }
 
+    @objc private func spotlightChanged() {
+        let picked = spotlightPopup.selectedItem?.representedObject as? String
+        guard let service, picked != service.spotlightSourceID else { return }
+        service.setSpotlightSource(picked)
+        reload()
+        onChange?()
+    }
+
     @objc private func toggleScope() {        showAll.toggle()
         rebuildApps()
     }
@@ -446,7 +489,7 @@ final class InputSourceSettingsPage: NSView, NSSearchFieldDelegate {
         guard let service, !service.memory.isEmpty else { return }
         let alert = NSAlert()
         alert.messageText = "清除所有输入法记忆？"
-        alert.informativeText = "共 \(service.memory.count) 个 App。清除后它们会重新开始积累。"
+        alert.informativeText = "共 \(service.memoryCount) 处记录。清除后它们会重新开始积累。"
         alert.alertStyle = .warning
         alert.addButton(withTitle: "清除")
         alert.addButton(withTitle: "取消")

@@ -38,6 +38,7 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate, NSTo
     private let rulerSettings: RulerSettingsStore?
     private let captureSettings: CaptureSettingsStore?
     private let recordingSettings: RecordingSettingsStore?
+    private let menuBarFold: MenuBarFoldController?
 
     /// 11 个页签在 560 宽下会被折进「»」溢出菜单，加宽到 680 才排得开
     private static let pageWidth: CGFloat = 680
@@ -48,8 +49,7 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate, NSTo
     ]
 
     /// 「网站」这个名字看起来像站点管理，看不出是在配输入法；
-    /// 现在这条链同时管网站和普通 App 的输入框，所以叫「输入框规则」
-    static let siteRulesTitle = "输入框规则"
+    static let siteRulesTitle = "网站规则"
     static let inputSourceTitle = "输入法"
     /// 「滚动」单看会被读成滚动截图；带上「平滑」才明确指的是鼠标滚轮的手感
     static let scrollTitle = "平滑滚动"
@@ -72,6 +72,7 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate, NSTo
     private var hotkeyPage: HotkeySettingsPage?
     private var historyPage: HistorySettingsPage?
     private var rulerPage: RulerSettingsPage?
+    private var menuBarPage: MenuBarSettingsPage?
 
     public init(loginItem: LoginItem,
                 inputSource: InputSourceService?,
@@ -79,7 +80,9 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate, NSTo
                 clipboard: ClipboardStore? = nil,
                 rulerSettings: RulerSettingsStore? = nil,
                 captureSettings: CaptureSettingsStore? = nil,
-                recordingSettings: RecordingSettingsStore? = nil) {
+                recordingSettings: RecordingSettingsStore? = nil,
+                menuBarFold: MenuBarFoldController? = nil) {
+        self.menuBarFold = menuBarFold
         self.loginItem = loginItem
         self.inputSource = inputSource
         self.smoothScroll = smoothScroll
@@ -141,6 +144,7 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate, NSTo
         hotkeyPage?.reload()
         historyPage?.reload()
         rulerPage?.reload()
+        menuBarPage?.reload()
     }
 
     // MARK: - 搭建
@@ -270,6 +274,14 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate, NSTo
             ("热键", "command", hotkey, 640),
             (Self.clipboardTitle, "clock.arrow.circlepath", history, 420),
         ]
+        if let menuBarFold {
+            let page = MenuBarSettingsPage(controller: menuBarFold)
+            page.onChange = { [weak self] in self?.onChange?() }
+            menuBarPage = page
+            // 紧跟「通用」：登录项/权限之后，下一个最常改的就是菜单栏行为
+            let after = entries.firstIndex { $0.title == "通用" } ?? 0
+            entries.insert(("菜单栏", "menubar.rectangle", page, 460), at: after + 1)
+        }
         if let rulerSettings {
             let ruler = RulerSettingsPage(store: rulerSettings)
             ruler.onChange = { [weak self] in self?.onChange?() }
@@ -281,7 +293,8 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate, NSTo
         }
 
         pages = entries.map { entry in
-            SettingsPage(identifier: NSToolbarItem.Identifier("page.\(entry.title)"),
+            ActionLog.action("prefs.measure", entry.title)
+            return SettingsPage(identifier: NSToolbarItem.Identifier("page.\(entry.title)"),
                          title: entry.title,
                          symbol: entry.symbol,
                          view: entry.view,

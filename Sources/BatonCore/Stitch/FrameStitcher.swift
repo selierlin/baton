@@ -91,19 +91,30 @@ public enum FrameStitcher {
         //
         // 于是本项有一条明确的能力边界：**两次抓帧之间位移超过 0.75 屏即视为超速**，
         // 拼接器不会硬凑。超速的处理在 ScrollCaptureSession 里（留断点标记）。
-        guard let primary = search(previous: previous, current: current,
-                                   band: max(8, height / 4), maxDy: max(2, height * 3 / 4)) else {
-            return nil
-        }
+        // 模板取自底部有纹理的一条带：页面底下常是纯色空白（短页面、聊天窗口底部），
+        // 固定取最底 25% 会因方差不足直接放弃匹配，滚不动也接不上——先看页面有没有动。
+        if isStationary(previous: previous, current: current) { return nil }
 
-        // 模板取的是底部内容区，不包含 sticky header：
-        // 若原样对齐就已经几乎零误差，说明页面压根没动，别硬找一个伪偏移。
-        if let zero = primary.scores.first(where: { $0.dy == 0 }),
-           Double(zero.score) / Double(primary.sampleCount) < Self.stationaryLimit {
-            return nil
+        let band = max(8, height / 4)
+        let candidates = templateBands(previous, band: band)
+        for start in candidates {
+            let maxDy = min(height * 3 / 4, start)
+            guard maxDy >= 2,
+                  let primary = search(previous: previous, current: current,
+                                       templateStart: start, band: band, maxDy: maxDy) else {
+                continue
+            }
+            // 原样对齐就几乎零误差：画面没动（或只有顶部固定区在动），别硬找一个伪偏移
+            if let zero = primary.scores.first(where: { $0.dy == 0 }),
+               Double(zero.score) / Double(primary.sampleCount) < Self.stationaryLimit {
+                return nil
+            }
+            if let match = resolve(primary, previous: previous, current: current,
+                                   uniqueness: 0.85, limit: maeLimit) {
+                return match
+            }
         }
-        return resolve(primary, previous: previous, current: current,
-                       uniqueness: 0.85, limit: maeLimit)
+        return nil
     }
 
     /// 单帧最多能可靠拼接的位移，占一帧高度的比例。
@@ -116,15 +127,35 @@ public enum FrameStitcher {
     ///
     /// 两种失败处理完全不同：没动就照旧等；接不上则要留着旧基线重试，
     /// 一旦换基线，中间那段内容就补不回来了。
+    ///
+    /// 直接比整帧：不再依赖模板带的方差——页面底部大面积纯色时模板本来就取不出来，
+    /// 老实现会把「静止的纯色底部」连续判成 miss，什么都不动也会留下黄色断点。
     public static func isStationary(previous: GrayFrame, current: GrayFrame) -> Bool {
         guard previous.width == current.width, previous.height == current.height,
-              previous.height >= 40,
-              let search = search(previous: previous, current: current,
-                                  band: max(8, previous.height / 4), maxDy: 0) else {
+              previous.height >= 40 else {
             return false
         }
-        guard let zero = search.scores.first(where: { $0.dy == 0 }) else { return false }
-        return Double(zero.score) / Double(search.sampleCount) < stationaryLimit
+        let width = previous.width
+        let height = previous.height
+        var total = 0
+        var count = 0
+        previous.pixels.withUnsafeBufferPointer { prev in
+            current.pixels.withUnsafeBufferPointer { cur in
+                var r = 0
+                while r < height {
+                    let base = r * width
+                    var c = 0
+                    while c < width {
+                        total += abs(Int(prev[base + c]) - Int(cur[base + c]))
+                        c += 2
+                    }
+                    count += (width + 1) / 2
+                    r += 2
+                }
+            }
+        }
+        guard count > 0 else { return false }
+        return Double(total) / Double(count) < stationaryLimit
     }
 
     private struct Search {
@@ -132,12 +163,52 @@ public enum FrameStitcher {
         let sampleCount: Int
     }
 
-    /// 在 `band` 大小的模板上滑 `maxDy` 行，返回每个位移的绝对差之和。
+    /// 按纹理挑模板带：从底部往上找，取第一条有纹理的带（越靠下搜索范围越大）。
+    /// 多返回两条做重试——底部被固定底栏 / 动图占住时，底部带会匹配失败。
+    private static func templateBands(_ frame: GrayFrame, band: Int) -> [Int] {
+        let height = frame.height
+        guard band > 0, band <= height else { return [] }
+        var starts: [Int] = []
+        let step = max(1, band / 2)
+        var start = height - band
+        while start >= 2 {
+            if linearVariance(frame, start: start, band: band) >= 4 {
+                starts.append(start)
+                if starts.count >= 3 { break }
+            }
+            start -= step
+        }
+        return starts
+    }
+
+    private static func linearVariance(_ frame: GrayFrame, start: Int, band: Int) -> Double {
+        let width = frame.width
+        let rowStride = 2
+        let colStride = 2
+        var mean = 0.0
+        var square = 0.0
+        var samples = 0
+        for r in stride(from: start, to: start + band, by: rowStride) {
+            for c in stride(from: 0, to: width, by: colStride) {
+                let value = Double(frame.pixels[r * width + c])
+                mean += value
+                square += value * value
+                samples += 1
+            }
+        }
+        guard samples > 0 else { return 0 }
+        mean /= Double(samples)
+        return square / Double(samples) - mean * mean
+    }
+
+    /// 在 `band` 大小的模板（位于 `templateStart` 行）上滑 `maxDy` 行，
+    /// 返回每个位移的绝对差之和。
     private static func search(previous: GrayFrame, current: GrayFrame,
-                               band: Int, maxDy: Int) -> Search? {
+                               templateStart: Int, band: Int, maxDy: Int) -> Search? {
         let width = previous.width
         let height = previous.height
-        guard band + maxDy <= height, band > 0 else { return nil }
+        guard band > 0, templateStart >= 0, templateStart + band <= height,
+              maxDy >= 0, templateStart - maxDy >= 0 else { return nil }
 
         let rowStride = 2
         let colStride = 2
@@ -145,35 +216,18 @@ public enum FrameStitcher {
         let sampleCols = (width + colStride - 1) / colStride
         let sampleCount = max(sampleRows * sampleCols, 1)
 
-        // 模板必须自己有点纹理，纯色区域根本判不出滚没滚
-        var mean = 0.0
-        var square = 0.0
-        var samples = 0
-        for r in stride(from: height - band, to: height, by: rowStride) {
-            for c in stride(from: 0, to: width, by: colStride) {
-                let value = Double(previous.pixels[r * width + c])
-                mean += value
-                square += value * value
-                samples += 1
-            }
-        }
-        guard samples > 0 else { return nil }
-        mean /= Double(samples)
-        let variance = square / Double(samples) - mean * mean
-        guard variance >= 4 else { return nil }
-
         var scores: [(dy: Int, score: Int)] = []
         scores.reserveCapacity(maxDy + 1)
 
         previous.pixels.withUnsafeBufferPointer { prev in
             current.pixels.withUnsafeBufferPointer { cur in
                 for dy in 0...maxDy {
-                    let start = height - band - dy
+                    let start = templateStart - dy
                     guard start >= 0 else { break }
                     var score = 0
                     var r = 0
                     while r < band {
-                        let pRow = (height - band + r) * width
+                        let pRow = (templateStart + r) * width
                         let cRow = (start + r) * width
                         var c = 0
                         while c < width {
@@ -211,20 +265,34 @@ public enum FrameStitcher {
         // 等高的卡片、分隔线都能让窄带在错误位置上凑出接近零的误差——
         // 真接受下来就是「44 行之后冒出 35 行乱码，然后从 40 行接下去」。
         // 真匹配的整个重叠区都该对得上，误配只在那一小条上对得上。
-        guard let overlap = overlapMAE(previous: previous, current: current, dy: best.dy),
-              overlap <= max(overlapFloor, mae * 3) else {
+        //
+        // 但重叠区里有动图 / 视频 / 闪动光标时，平均误差会被一小块脏区域拉爆，
+        // 整段都接不上照样留断点。所以再看「差异较大像素的占比」：
+        // 只有局部一两个小块在动时占比很低，仍按真匹配接受；错位时整区都不同，占比很高。
+        guard let overlap = overlapStats(previous: previous, current: current, dy: best.dy) else {
             return nil
         }
+        let limit = max(overlapFloor, mae * 3)
+        let accepted = overlap.mae <= limit
+            || (overlap.badFraction <= 0.02 && overlap.mae <= 40)
+        guard accepted else { return nil }
 
         return Match(offset: best.dy * sampleStep, mae: mae)
     }
 
-    /// `dy`（降采样行）位移下，上一帧与当前帧整个重叠区的平均绝对误差。
+    private struct OverlapStats {
+        let mae: Double
+        /// 灰度差超过 32 的采样像素占比。
+        let badFraction: Double
+    }
+
+    /// `dy`（降采样行）位移下，上一帧与当前帧整个重叠区的误差统计。
     ///
     /// 重叠区 = 上一帧第 `dy` 行到末尾 ↔ 当前帧第 0 行到 `height - dy`。
     /// 上下各留一点边：吸顶导航、固定底栏是「不动」的，它们出现在重叠区里
     /// 只会把正确匹配的误差拉高，正好把误配的判据搞钝。
-    private static func overlapMAE(previous: GrayFrame, current: GrayFrame, dy: Int) -> Double? {
+    private static func overlapStats(previous: GrayFrame, current: GrayFrame,
+                                     dy: Int) -> OverlapStats? {
         let width = previous.width
         let height = previous.height
         let overlapRows = height - dy
@@ -236,6 +304,7 @@ public enum FrameStitcher {
         guard from + 4 <= to, overlapRows >= 6 else { return nil }
 
         var total = 0
+        var bad = 0
         var count = 0
         previous.pixels.withUnsafeBufferPointer { prev in
             current.pixels.withUnsafeBufferPointer { cur in
@@ -245,7 +314,9 @@ public enum FrameStitcher {
                     let cRow = (r - dy) * width
                     var c = 0
                     while c < width {
-                        total += abs(Int(prev[pRow + c]) - Int(cur[cRow + c]))
+                        let diff = abs(Int(prev[pRow + c]) - Int(cur[cRow + c]))
+                        total += diff
+                        if diff > 32 { bad += 1 }
                         c += 2
                     }
                     count += (width + 1) / 2
@@ -254,6 +325,7 @@ public enum FrameStitcher {
             }
         }
         guard count > 0 else { return nil }
-        return Double(total) / Double(count)
+        return OverlapStats(mae: Double(total) / Double(count),
+                            badFraction: Double(bad) / Double(count))
     }
 }

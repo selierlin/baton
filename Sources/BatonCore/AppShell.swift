@@ -41,6 +41,9 @@ public final class AppShell: NSObject {
     private var pinStore: PinStore?
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
+    /// 菜单栏图标折叠。懒加载不行：菜单项要能随时问它的状态。
+    private var menuBarFold: MenuBarFoldController?
+    private var menuBarFoldMenuItem: NSMenuItem?
     private var loginMenuItem: NSMenuItem?
     private var inputSourceMenuItem: NSMenuItem?
     private var smoothScrollMenuItem: NSMenuItem?
@@ -132,6 +135,11 @@ public final class AppShell: NSObject {
         pinController.setDrawsOutline(!captureSettings.settings.addsShadow)
 
         buildStatusItem()
+        let fold = MenuBarFoldController()
+        fold.onChange = { [weak self] in self?.refreshMenuBarFoldItem() }
+        menuBarFold = fold
+        fold.start()
+        refreshMenuBarFoldItem()
         startHotkeys()
         wireRecorder()
         observeMenuActions()
@@ -287,10 +295,12 @@ public final class AppShell: NSObject {
         case .recordScreen: recordScreen()
         case .recordWindow: recordWindow()
         case .recordApp: recordApp()
+        case .toggleMenuBarFold: menuBarFold?.toggle()
         }
     }
 
     public func stop() {
+        menuBarFold?.stop()
         smoothScroll?.finishGesture()
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
@@ -372,6 +382,14 @@ public final class AppShell: NSObject {
         menu.addItem(hotkeyItem(.clipboard, "剪贴板历史", #selector(showClipboard),
                                 symbol: "list.clipboard"))
         menu.addItem(hotkeyItem(.ruler, "屏幕尺子", #selector(showRuler), symbol: "ruler"))
+
+        // 菜单栏图标管理：高频入口给个顶层项，细节放设置页
+        let foldItem = hotkeyItem(.toggleMenuBarFold, "收起菜单栏图标",
+                                  #selector(toggleMenuBarFold), symbol: "menubar.rectangle")
+        menuBarFoldMenuItem = foldItem
+        menu.addItem(foldItem)
+        menu.addItem(makeItem("菜单栏图标…", action: #selector(showMenuBarSettings),
+                              symbol: "eye.slash"))
 
         // 开关平铺：设置页里也有，但切换频率高，不想每次都开窗口。
         // 以前塞在「高级」里——那名字让人以为是危险选项，反而没人去点。
@@ -548,6 +566,17 @@ public final class AppShell: NSObject {
                      message: "\(reason)\n\n已打开系统授权入口；授权后请在本菜单重新勾选。")
     }
 
+    @objc private func toggleMenuBarFold() { menuBarFold?.toggle() }
+
+    @objc private func showMenuBarSettings() { openPreferences(titled: "菜单栏") }
+
+    /// 标题跟着折叠状态走：菜单里同时出现「收起」和「展开」两种说法时用户才不用猜。
+    private func refreshMenuBarFoldItem() {
+        guard let fold = menuBarFold, let item = menuBarFoldMenuItem else { return }
+        item.title = fold.isCollapsed ? "展开菜单栏图标" : "收起菜单栏图标"
+        item.isEnabled = fold.isEnabled && !fold.hiddenIcons.isEmpty
+    }
+
     @objc private func showPreferencesFromMenu() { openPreferences() }
 
     @objc private func exportDiagnosticsFromMenu() { exportDiagnostics() }
@@ -573,7 +602,8 @@ public final class AppShell: NSObject {
                                                       clipboard: clipboard?.store,
                                                       rulerSettings: rulerSettings,
                                                       captureSettings: captureSettings,
-                                                      recordingSettings: recordingSettings)
+                                                      recordingSettings: recordingSettings,
+                                                      menuBarFold: menuBarFold)
             created.onChange = { [weak self] in
                 guard let self else { return }
                 self.hub.setScrollInterceptor(self.makeScrollInterceptor())
@@ -610,6 +640,7 @@ public final class AppShell: NSObject {
 
     /// 设置里改了开关后，菜单栏的勾选要跟着走。
     private func refreshToggleStates() {
+        refreshMenuBarFoldItem()
         inputSourceMenuItem?.state = (inputSource?.isEnabled ?? false) ? .on : .off
         smoothScrollMenuItem?.state = (smoothScroll?.isEnabled ?? false) ? .on : .off
         refreshLoginMenuItem()
@@ -665,10 +696,14 @@ public final class AppShell: NSObject {
         } ?? "-"
         let input = DiagnosticBundle.Snapshot.InputState(
             enabled: inputSource?.isEnabled ?? false,
-            switchDelayMs: inputSource?.switchDelayMs ?? 0,
+            restorePreviouslyUsed: inputSource?.configuration.restorePreviouslyUsed ?? false,
+            cjkvFixEnabled: inputSource?.configuration.cjkvFixEnabled ?? false,
+            cjkvFixStrategy: inputSource?.configuration.cjkvFixStrategy.rawValue ?? "-",
             currentSource: inputSource?.currentSourceID ?? "-",
+            defaultSource: inputSource?.defaultSourceID ?? "-",
             ruleCount: inputSource?.rules.count ?? 0,
-            memoryCount: inputSource?.memory.count ?? 0,
+            browserRuleCount: inputSource?.browserRules.count ?? 0,
+            memoryCount: inputSource?.memoryCount ?? 0,
             installed: inputSource?.installedSources.map(\.id) ?? [],
             missingSources: inputSource?.missingSources.map(\.name) ?? []
         )
@@ -1051,10 +1086,11 @@ capturesAudio: recordingSettings.capturesAudio,
         ActionLog.action("capture.begin",
                          "intent=\(intent.logText) action=\(action.logText) front=\(NSWorkspace.shared.frontmostApplication?.localizedName ?? "-")")
         // 上一次的结果窗（OCR / 翻译）可能还开着、只是被别的 App 压下去了。
-        // 下面的 activate 会把自己所有窗口重新提到最前，那扇旧窗会突然「复活」，
-        // 和新结果窗一起摆在眼前。既然已经在开新的一场，旧结果就该退场。
+        // 既然已经在开新的一场，旧结果就该退场，别和这次的结果一起摆在眼前。
         translator?.hidePanel()
-        NSApp.activate()
+        // 这里**不能**先 activate：一激活，前台开着的菜单 / popup 当场开始收起动画，
+        // 而抓帧要 70–100ms 后才发出去，截到的就是半透明的中间态（下拉菜单最明显）。
+        // 「窗口浮到前面」交给 OverlayKit.present() 和 presentAnnotation() 里的 activate。
         Task { [weak self] in
             guard let self else { return }
             // OCR/翻译在识别完之前一直占着这条链路：那几秒里屏幕上只有「正在识别…」，

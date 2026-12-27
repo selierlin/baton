@@ -57,7 +57,7 @@ public struct ConfigBundle: Codable, Sendable, Equatable {
     public var smoothScroll: SmoothScrollSettings?
     public var recording: Recording?
     public var hotkeys: HotkeySettings?
-    public var inputSource: InputSourceSettings?
+    public var inputSource: InputSourceConfiguration?
     public var translate: TranslateSettings?
     public var ocr: OCRSettings?
     public var ruler: RulerSettings?
@@ -70,7 +70,7 @@ public struct ConfigBundle: Codable, Sendable, Equatable {
                 smoothScroll: SmoothScrollSettings? = nil,
                 recording: Recording? = nil,
                 hotkeys: HotkeySettings? = nil,
-                inputSource: InputSourceSettings? = nil,
+                inputSource: InputSourceConfiguration? = nil,
                 translate: TranslateSettings? = nil,
                 ocr: OCRSettings? = nil,
                 ruler: RulerSettings? = nil,
@@ -96,7 +96,7 @@ public struct ConfigBundle: Codable, Sendable, Equatable {
         if smoothScroll != nil { names.append("平滑滚动") }
         if recording != nil { names.append("录制") }
         if hotkeys != nil { names.append("热键") }
-        if inputSource != nil { names.append("输入法记忆") }
+        if inputSource != nil { names.append("输入法") }
         if translate != nil { names.append("翻译") }
         if ocr != nil { names.append("OCR") }
         if ruler != nil { names.append("尺子") }
@@ -123,12 +123,30 @@ public struct ConfigBundle: Codable, Sendable, Equatable {
         smoothScroll = try? container.decodeIfPresent(SmoothScrollSettings.self, forKey: .smoothScroll)
         recording = try? container.decodeIfPresent(Recording.self, forKey: .recording)
         hotkeys = try? container.decodeIfPresent(HotkeySettings.self, forKey: .hotkeys)
-        inputSource = try? container.decodeIfPresent(InputSourceSettings.self, forKey: .inputSource)
+        if let decoded = try? container.decodeIfPresent(InputSourceConfiguration.self,
+                                                       forKey: .inputSource) {
+            // 旧版导出的配置包没有 version，按 v1 迁移
+            if decoded.version < InputSourceConfiguration.currentVersion,
+               let legacy = try? container.decodeIfPresent(LegacyInputSourceSettings.self,
+                                                           forKey: .inputSource) {
+                var dropped = 0
+                inputSource = InputSourceConfiguration(legacy: legacy,
+                                                       defaultSourceID: nil,
+                                                       droppedFieldRuleCount: &dropped)
+            } else {
+                inputSource = decoded.version >= InputSourceConfiguration.currentVersion
+                    ? decoded
+                    : nil
+            }
+        } else {
+            inputSource = nil
+        }
         translate = try? container.decodeIfPresent(TranslateSettings.self, forKey: .translate)
         ocr = try? container.decodeIfPresent(OCRSettings.self, forKey: .ocr)
         ruler = try? container.decodeIfPresent(RulerSettings.self, forKey: .ruler)
         clipboard = try? container.decodeIfPresent(Clipboard.self, forKey: .clipboard)
     }
+
 
     public func encoded() throws -> Data {
         let encoder = JSONEncoder()

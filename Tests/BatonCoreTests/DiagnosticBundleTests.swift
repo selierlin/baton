@@ -36,9 +36,13 @@ final class DiagnosticBundleTests: XCTestCase {
             architecture: "arm64",
             frontApp: "Google Chrome (com.google.Chrome)",
             input: .init(enabled: true,
-                         switchDelayMs: 200,
+                         restorePreviouslyUsed: true,
+                         cjkvFixEnabled: false,
+                         cjkvFixStrategy: "temporaryInputWindow",
                          currentSource: "com.bytedance.inputmethod.doubaoime.pinyin",
+                         defaultSource: "com.apple.keylayout.ABC",
                          ruleCount: 3,
+                         browserRuleCount: 2,
                          memoryCount: 12,
                          installed: ["com.apple.keylayout.ABC",
                                      "com.bytedance.inputmethod.doubaoime.pinyin"],
@@ -76,7 +80,9 @@ final class DiagnosticBundleTests: XCTestCase {
         let summary = try String(contentsOf: unpacked.appendingPathComponent("环境与输入法.txt"),
                                  encoding: .utf8)
         XCTAssertTrue(summary.contains("0.1.1 (77)"))
-        XCTAssertTrue(summary.contains("切换延迟：200ms"))
+        XCTAssertTrue(summary.contains("网站规则：2 条"))
+        XCTAssertTrue(summary.contains("恢复上次用过的源：开"))
+        XCTAssertTrue(summary.contains("全局默认源：com.apple.keylayout.ABC"))
         XCTAssertTrue(summary.contains("doubaoime.pinyin"))
         XCTAssertTrue(summary.contains("覆盖区间：00:00:00.000 ~ 00:00:19.019"))
         XCTAssertTrue(summary.contains("搜狗拼音"))

@@ -38,9 +38,9 @@ public final class ConfigTransfer {
         captureSection.lastArea = nil
 
         // `pid:1234` 是拿不到 bundle id 时的兜底键，换台机器必然对不上；留着只会越积越多
-        var inputSection = inputSource?.settings
+        var inputSection = inputSource?.configuration
         if let memory = inputSection?.memory {
-            inputSection?.memory = memory.filter { !$0.key.hasPrefix("pid:") }
+            inputSection?.memory = memory.filter { !$0.key.contains(":pid:") }
         }
 
         return ConfigBundle(
@@ -86,7 +86,7 @@ public final class ConfigTransfer {
         }
 
         if let section = bundle.inputSource {
-            inputSource?.replaceSettings(section)
+            inputSource?.replaceConfiguration(section)
         }
 
         if let section = bundle.translate {

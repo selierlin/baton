@@ -7,20 +7,31 @@ import Foundation
 /// 会很浪费（一屏常驻几十个窗），而窗口本身在这段时间里几乎不会变。
 @MainActor
 public final class PickService {
-    private var windows: [WindowInfo] = []
+    private var windowsAll: [WindowInfo] = []
     private var windowsAt: CFAbsoluteTime = 0
     private let windowTTL: CFAbsoluteTime = 0.12
 
     public init() {}
 
     public func invalidate() {
-        windows = []
+        windowsAll = []
         windowsAt = 0
     }
 
     public func probe(kind: PickTarget.Kind,
                       at point: CGPoint,
                       in display: DisplayFrame) -> PickTarget? {
+        // 菜单栏在系统层（layer 24），不是普通窗口。悬停在上面框整块屏：
+        // 单独截菜单栏的场景很少，按「选中整屏」处理更顺手。
+        // 返回 `.element` 类型：不带 windowID，截的是冻结帧里的整屏，不走窗口抓取。
+        if let bar = menuBar(at: point) {
+            return makeTarget(kind: .element,
+                              rect: display.screenFrame,
+                              label: "全屏",
+                              window: bar,
+                              display: display)
+        }
+
         guard let window = window(at: point) else { return nil }
 
         switch kind {
@@ -59,13 +70,21 @@ public final class PickService {
             + " window=\(window.ownerName) \(window.bounds)"
     }
 
-    private func window(at point: CGPoint) -> WindowInfo? {
+    private func refreshWindowsIfNeeded() {
         let now = CFAbsoluteTimeGetCurrent()
-        if windows.isEmpty || now - windowsAt > windowTTL {
-            windows = WindowPicker.enumerate(excludingPID: getpid())
-            windowsAt = now
-        }
-        return WindowPicker.pick(point, from: windows, excludingPID: getpid())
+        guard windowsAll.isEmpty || now - windowsAt > windowTTL else { return }
+        windowsAll = WindowPicker.enumerateAll()
+        windowsAt = now
+    }
+
+    private func window(at point: CGPoint) -> WindowInfo? {
+        refreshWindowsIfNeeded()
+        return WindowPicker.pick(point, from: windowsAll, excludingPID: getpid())
+    }
+
+    private func menuBar(at point: CGPoint) -> WindowInfo? {
+        refreshWindowsIfNeeded()
+        return WindowPicker.menuBar(at: point, from: windowsAll)
     }
 
     /// 元素框太碎（&lt; 6pt）或几乎等于整窗时没有拾取价值，退回窗口。

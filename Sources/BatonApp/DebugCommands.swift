@@ -160,6 +160,11 @@ case "--input-sources":
     }
     exit(0)
 
+case "--input-source-probe":
+    let seconds = args.count > 1 ? (Double(args[1]) ?? 15) : 15
+    runInputSourceProbe(seconds: seconds)
+    exit(0)
+
 case "--input-switch":
     guard args.count > 1 else {
         print("usage: Baton --input-switch <input-source-id>")
@@ -1382,4 +1387,122 @@ case "--pick-probe":
 default:
     break
 }
+}
+
+/// 输入法重构探针：把触发器 → reconciler 的 action / snapshot 序列打出来。
+///
+/// 用现网 `input-source.json`：v2 直接读，v1 现场迁移但不写回，避免探针改用户配置。
+/// 缓存只放内存，退出即丢。
+@MainActor
+private func runInputSourceProbe(seconds: TimeInterval) {
+    let hub = EventHub()
+    let catalog = InputSourceCatalog()
+    let store = try? InputSourceStore()
+
+    var configuration: InputSourceConfiguration
+    if let url = store?.url,
+       let data = try? Data(contentsOf: url),
+       let v2 = try? JSONDecoder().decode(InputSourceConfiguration.self, from: data),
+       v2.version >= 2 {
+        configuration = v2
+        print("[probe] config=v2 default=\(v2.defaultSourceID ?? "-") "
+              + "apps=\(v2.apps.count) sites=\(v2.browserRules.count) memory=\(v2.memory.count) "
+              + "cjkvFix=\(v2.cjkvFixEnabled) strategy=\(v2.cjkvFixStrategy.rawValue)")
+        for rule in v2.browserRules {
+            print("[probe]   site=\(rule.type.rawValue):\(rule.value) → \(rule.sourceID)")
+        }
+    } else {
+        let legacy = store?.loadLegacy() ?? LegacyInputSourceSettings()
+        var dropped = 0
+        let defaultSourceID = probeDefaultSourceID(catalog)
+        configuration = InputSourceConfiguration(legacy: legacy,
+                                                 defaultSourceID: defaultSourceID,
+                                                 droppedFieldRuleCount: &dropped)
+        print("[probe] config=v1→v2 default=\(defaultSourceID ?? "-") "
+              + "apps=\(configuration.apps.count) sites=\(configuration.browserRules.count) "
+              + "memory=\(configuration.memory.count) droppedFieldRules=\(dropped)")
+        for rule in configuration.browserRules {
+            print("[probe]   site=\(rule.type.rawValue):\(rule.value) → \(rule.sourceID)")
+        }
+    }
+
+    let environment = ProcessInfo.processInfo.environment
+    if environment["BATON_CJKV_FIX"] == "1" {
+        configuration.cjkvFixEnabled = true
+        if let raw = environment["BATON_CJKV_STRATEGY"],
+           let strategy = InputSourceCJKVStrategy(rawValue: raw) {
+            configuration.cjkvFixStrategy = strategy
+        }
+    }
+
+    var memory = configuration.memory
+    let switcher = InputSourceSwitcher(configuration: { configuration },
+                                       ownBundleID: "com.selier.baton")
+    switcher.onFinish = { target, actual in
+        print("[probe] finish target=\(target.persistentID) actual=\(actual?.persistentID ?? "-")")
+    }
+
+    var lastReportedSource: InputSourceID?
+    func readShielded() -> InputSourceID? {
+        let source = switcher.reconciliationSource()
+        if let source, source != lastReportedSource {
+            lastReportedSource = source
+            print("[probe] read src=\(source.persistentID)")
+        }
+        return source
+    }
+
+    let reconciler = InputSourceReconciler(dependencies: .init(
+        readActual: { readShielded() },
+        rule: { context in
+            var current = configuration
+            current.memory = memory
+            return InputSourcePolicy.resolve(context, configuration: current)
+        },
+        select: { target, context in
+            print("[probe] select target=\(target.persistentID) ctx=\(context?.description ?? "-")")
+            switcher.switchTo(target, context: context)
+        },
+        cache: { context, source in
+            guard let key = context.cacheKey else { return }
+            if InputSourcePolicy.shouldCache(context, source: source, configuration: configuration) {
+                memory[key] = source.persistentID
+            } else {
+                memory.removeValue(forKey: key)
+            }
+        }
+    ))
+
+    reconciler.onSnapshot = { snapshot in
+        print("[probe] snapshot ctx=\(snapshot.context?.description ?? "-") "
+              + "src=\(snapshot.source.persistentID) reason=\(snapshot.reason)")
+    }
+
+    let triggers = InputSourceTriggers(
+        hub: hub,
+        reconciler: reconciler,
+        configuration: { configuration },
+        readSource: { readShielded() },
+        ownBundleID: "com.selier.baton"
+    )
+    triggers.suppressesOwnActivation = { switcher.suppressesSelfActivation }
+
+    print("[probe] ax=\(AXIsProcessTrusted()) front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-") "
+          + "cjkvFix=\(configuration.cjkvFixEnabled) strategy=\(configuration.cjkvFixStrategy.rawValue)")
+    hub.start()
+    triggers.start()
+    print("[probe] running \(Int(seconds))s — 切 App / 切 Space / 手动换源观察日志")
+    RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    triggers.stop()
+    hub.stop()
+    print("[probe] done")
+}
+
+@MainActor
+private func probeDefaultSourceID(_ catalog: InputSourceCatalog) -> String? {
+    let all = catalog.all
+    if all.contains(where: { $0.id == "com.apple.keylayout.ABC" }) {
+        return "com.apple.keylayout.ABC"
+    }
+    return all.first(where: { $0.isASCIICapable })?.id ?? catalog.currentID
 }

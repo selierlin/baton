@@ -27,6 +27,17 @@ public final class InputSourceCatalog {
         return Self.stringProperty(source, kTISPropertyLocalizedName)
     }
 
+    /// 当前源的完整身份（含输入法 mode）。CJKV 输入法的 sourceID 只能定位到
+    /// 「这个输入法」，modeID 才区分拼音/双拼/五笔。
+    public var currentIdentity: InputSourceIdentity? {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let id = Self.stringProperty(source, kTISPropertyInputSourceID) else {
+            return nil
+        }
+        return InputSourceIdentity(sourceID: id,
+                                   inputModeID: Self.stringProperty(source, kTISPropertyInputModeID))
+    }
+
     /// 只列「能选、已启用、属于键盘类」的源，避免把 Touch Bar / 手写之类混进来。
     public var all: [InputSourceInfo] {
         let conditions: [CFString: Any] = [
@@ -85,6 +96,64 @@ public final class InputSourceCatalog {
 
     public func contains(id: String) -> Bool {
         source(withID: id) != nil
+    }
+
+    /// 按完整身份找 TIS 对象（R1）：先按 inputModeID 精确匹配，再退回 sourceID。
+    /// 每次都重新枚举，不长期持有 TIS 引用——输入源启停后旧引用可能失效。
+    public func tisSource(for identity: InputSourceIdentity) -> TISInputSource? {
+        let candidates = selectableKeyboardSources()
+        if let modeID = identity.inputModeID,
+           let match = candidates.first(where: {
+               Self.stringProperty($0, kTISPropertyInputModeID) == modeID
+           }) {
+            return match
+        }
+        return candidates.first {
+            Self.stringProperty($0, kTISPropertyInputSourceID) == identity.sourceID
+        } ?? source(withID: identity.sourceID)
+    }
+
+    /// 按完整身份切换。`TISSelectInputSource` 返回 noErr 只代表请求被接受。
+    @discardableResult
+    public func select(_ identity: InputSourceIdentity) -> SelectOutcome {
+        let before = currentID
+        guard let source = tisSource(for: identity) else {
+            return SelectOutcome(target: identity.persistentID, before: before, after: before,
+                                 status: OSStatus(paramErr))
+        }
+        let status = TISSelectInputSource(source)
+        return SelectOutcome(target: identity.persistentID, before: before, after: currentID, status: status)
+    }
+
+    public func isCJKV(_ identity: InputSourceIdentity) -> Bool {
+        tisSource(for: identity).map(Self.isCJKV) ?? false
+    }
+
+    /// 一个非 CJKV 的可选源。bounce 修复要拿它当临时落脚点。
+    public func nonCJKVIdentity() -> InputSourceIdentity? {
+        let candidates = selectableKeyboardSources().filter { !Self.isCJKV($0) }
+        let preferred = candidates.first {
+            Self.boolProperty($0, kTISPropertyInputSourceIsASCIICapable)
+        }
+        guard let chosen = preferred ?? candidates.first,
+              let id = Self.stringProperty(chosen, kTISPropertyInputSourceID) else {
+            return nil
+        }
+        return InputSourceIdentity(sourceID: id,
+                                   inputModeID: Self.stringProperty(chosen, kTISPropertyInputModeID))
+    }
+
+    private func selectableKeyboardSources() -> [TISInputSource] {
+        let conditions: [CFString: Any] = [
+            kTISPropertyInputSourceCategory: kTISCategoryKeyboardInputSource,
+            kTISPropertyInputSourceIsSelectCapable: true,
+            kTISPropertyInputSourceIsEnabled: true,
+        ]
+        guard let raw = TISCreateInputSourceList(conditions as CFDictionary, false)?.takeRetainedValue(),
+              let sources = raw as? [TISInputSource] else {
+            return []
+        }
+        return sources
     }
 
     /// 给进程级直接激活用：私有通道需要 TIS 对象本身，不能只给 ID。

@@ -64,6 +64,20 @@ final class WindowPickerTests: XCTestCase {
         XCTAssertEqual(titled.displayLabel, "访达 — 下载")
     }
 
+    // MARK: - 菜单栏
+
+    func testMenuBarIsPickedAsSystemTarget() {
+        let bar = window(id: 3, pid: 0, owner: "Window Server", layer: 24,
+                         bounds: CGRect(x: 0, y: 0, width: 1440, height: 24))
+        let app = window(id: 1, bounds: CGRect(x: 0, y: 24, width: 1440, height: 876))
+
+        XCTAssertTrue(WindowPicker.isMenuBar(bar))
+        XCTAssertEqual(WindowPicker.menuBar(at: CGPoint(x: 700, y: 10), from: [app, bar])?.windowID, 3)
+        XCTAssertNil(WindowPicker.menuBar(at: CGPoint(x: 700, y: 40), from: [app, bar]))
+        // 普通窗口即使横跨顶部也不算菜单栏
+        XCTAssertFalse(WindowPicker.isMenuBar(app))
+    }
+
     // MARK: - 活动窗口
 
     /// 前台 App 可能有一堆附属窗口（工具面板、浮层），列表是「前到后」，

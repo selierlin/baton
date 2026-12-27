@@ -13,24 +13,36 @@ public enum DiagnosticBundle {
     public struct Snapshot: Sendable {
         public struct InputState: Sendable {
             public var enabled: Bool
-            public var switchDelayMs: Int
+            public var restorePreviouslyUsed: Bool
+            public var cjkvFixEnabled: Bool
+            public var cjkvFixStrategy: String
             public var currentSource: String
+            public var defaultSource: String
             public var ruleCount: Int
+            public var browserRuleCount: Int
             public var memoryCount: Int
             public var installed: [String]
             public var missingSources: [String]
 
             public init(enabled: Bool,
-                        switchDelayMs: Int,
+                        restorePreviouslyUsed: Bool,
+                        cjkvFixEnabled: Bool,
+                        cjkvFixStrategy: String,
                         currentSource: String,
+                        defaultSource: String,
                         ruleCount: Int,
+                        browserRuleCount: Int,
                         memoryCount: Int,
                         installed: [String],
                         missingSources: [String]) {
                 self.enabled = enabled
-                self.switchDelayMs = switchDelayMs
+                self.restorePreviouslyUsed = restorePreviouslyUsed
+                self.cjkvFixEnabled = cjkvFixEnabled
+                self.cjkvFixStrategy = cjkvFixStrategy
                 self.currentSource = currentSource
+                self.defaultSource = defaultSource
                 self.ruleCount = ruleCount
+                self.browserRuleCount = browserRuleCount
                 self.memoryCount = memoryCount
                 self.installed = installed
                 self.missingSources = missingSources
@@ -166,10 +178,13 @@ public enum DiagnosticBundle {
             "",
             "输入法自动切换",
             "  开关：\(input.enabled ? "开" : "关")",
-            "  切换延迟：\(input.switchDelayMs)ms",
+            "  恢复上次用过的源：\(input.restorePreviouslyUsed ? "开" : "关")",
+            "  CJKV 修复：\(input.cjkvFixEnabled ? input.cjkvFixStrategy : "关")",
             "  当前源：\(input.currentSource)",
+            "  全局默认源：\(input.defaultSource)",
             "  App 规则：\(input.ruleCount) 条",
-            "  App 记忆：\(input.memoryCount) 条",
+            "  网站规则：\(input.browserRuleCount) 条",
+            "  记忆：\(input.memoryCount) 条",
             "  可用源：",
         ]
         lines.append(contentsOf: input.installed.isEmpty

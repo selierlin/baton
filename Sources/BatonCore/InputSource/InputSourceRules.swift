@@ -1,210 +1,217 @@
 import Foundation
 
-/// 输入法规则与记忆。规则是显式的、用户配的；记忆是自动积累的「这个 App 上次用哪个源」。
-public struct InputSourceSettings: Codable, Sendable, Equatable {
-    /// 总开关。关掉后不切换，但仍会记录（下次打开能直接用）
-    public var enabled: Bool
-    /// bundle id → 输入源 ID。显式规则优先于记忆
-    public var rules: [String: String]
-    /// bundle id → 上次离开该 App 时用的输入源 ID
-    public var memory: [String: String]
-    /// 完全不接管的 App：不套规则、不记记忆。适合那些自己管输入法的编辑器/终端
-    public var ignored: Set<String>
-    /// 切到前台 App 后延迟多少毫秒再切输入源。0 表示立即。
-    /// Electron / JetBrains 这类 App 在激活瞬间切源，首个按键可能落在旧源上
-    public var switchDelayMs: Int
-    /// 浏览器地址栏用哪个源。nil = 不管地址栏。
-    /// 敲网址是纯 ASCII 动作，中文输入法会让 `github` 先变成候选词，删了重打很烦。
-    public var addressBarSourceID: String?
-    /// 网站规则：可以整站一个源，也可以只在某个输入框（按 placeholder 关键字）里换
-    public var siteRules: [SiteRule]
-    /// 输入源 ID → 显示名。系统只给「当前装着的」源名字，卸载后就查不到了，
-    /// 所以顺手存一份：换掉输入法时，失效提示才能说「搜狗拼音」而不是一串 bundle id。
-    /// 只保留仍在用的和配置里引用到的，不会无限长。
-    public var sourceNames: [String: String]
+/// 某个 App / 网站是否需要「恢复上次用过的源」。
+///
+/// - `inherit`：跟随全局 `restorePreviouslyUsed`
+/// - `restore`：永远记住
+/// - `useDefault`（JSON 里写 `default`）：永远用规则/默认源
+public enum InputSourceRestorePolicy: String, Codable, Sendable, CaseIterable {
+    case inherit
+    case restore
+    case useDefault = "default"
+}
 
-    public init(enabled: Bool = true,
-                rules: [String: String] = [:],
-                memory: [String: String] = [:],
-                ignored: Set<String> = [],
-                switchDelayMs: Int = 0,
-                addressBarSourceID: String? = nil,
-                siteRules: [SiteRule] = [],
-                sourceNames: [String: String] = [:]) {
-        self.enabled = enabled
-        self.rules = rules
-        self.memory = memory
-        self.ignored = ignored
-        self.switchDelayMs = switchDelayMs
-        self.addressBarSourceID = addressBarSourceID
-        self.siteRules = siteRules
-        self.sourceNames = sourceNames
+/// CJKV 修复的两种执行路径，运行时可切换。
+public enum InputSourceCJKVStrategy: String, Codable, Sendable, CaseIterable {
+    /// bounce 到非 CJKV 源，再发系统「选择上一个输入法」快捷键
+    case previousInputSourceShortcut
+    /// 建一个透明的临时输入窗口，逼系统重建输入上下文
+    case temporaryInputWindow
+}
+
+public struct InputSourceAppRule: Codable, Sendable, Equatable {
+    /// nil 或空串 = 不强制，落到全局默认源
+    public var forcedSourceID: String?
+    public var restore: InputSourceRestorePolicy
+    public var hideIndicator: Bool
+
+    public init(forcedSourceID: String? = nil,
+                restore: InputSourceRestorePolicy = .inherit,
+                hideIndicator: Bool = false) {
+        self.forcedSourceID = forcedSourceID
+        self.restore = restore
+        self.hideIndicator = hideIndicator
     }
 
-    // 旧版本只写了 enabled/rules/memory 三个键；缺省字段要能补默认值，不能让整份配置解码失败。
     private enum CodingKeys: String, CodingKey {
-        case enabled, rules, memory, ignored, switchDelayMs, addressBarSourceID, siteRules, sourceNames
+        case forcedSourceID, restore, hideIndicator
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        forcedSourceID = try container.decodeIfPresent(String.self, forKey: .forcedSourceID)
+        restore = try container.decodeIfPresent(InputSourceRestorePolicy.self, forKey: .restore) ?? .inherit
+        hideIndicator = try container.decodeIfPresent(Bool.self, forKey: .hideIndicator) ?? false
+    }
+}
+
+public enum InputSourceBrowserRuleType: String, Codable, Sendable, CaseIterable {
+    case domainSuffix
+    case domain
+    case urlRegex
+}
+
+public struct InputSourceBrowserRule: Codable, Sendable, Equatable, Identifiable {
+    public var type: InputSourceBrowserRuleType
+    public var value: String
+    public var sourceID: String
+    public var restore: InputSourceRestorePolicy
+    public var hideIndicator: Bool
+    public var disabled: Bool
+    public var lastUsed: Date?
+
+    public init(type: InputSourceBrowserRuleType,
+                value: String,
+                sourceID: String,
+                restore: InputSourceRestorePolicy = .inherit,
+                hideIndicator: Bool = false,
+                disabled: Bool = false,
+                lastUsed: Date? = nil) {
+        self.type = type
+        self.value = value
+        self.sourceID = sourceID
+        self.restore = restore
+        self.hideIndicator = hideIndicator
+        self.disabled = disabled
+        self.lastUsed = lastUsed
+    }
+
+    /// 规则在列表里按顺序生效（先命中先赢），id 只用于界面去重。
+    public var id: String { "\(type.rawValue):\(value)" }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, value, sourceID, restore, hideIndicator, disabled, lastUsed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decodeIfPresent(InputSourceBrowserRuleType.self, forKey: .type) ?? .domainSuffix
+        value = try container.decodeIfPresent(String.self, forKey: .value) ?? ""
+        sourceID = try container.decodeIfPresent(String.self, forKey: .sourceID) ?? ""
+        restore = try container.decodeIfPresent(InputSourceRestorePolicy.self, forKey: .restore) ?? .inherit
+        hideIndicator = try container.decodeIfPresent(Bool.self, forKey: .hideIndicator) ?? false
+        disabled = try container.decodeIfPresent(Bool.self, forKey: .disabled) ?? false
+        lastUsed = try container.decodeIfPresent(Date.self, forKey: .lastUsed)
+    }
+}
+
+/// `input-source.json` 的 v2 结构。
+///
+/// 解析对缺省字段宽容：未知键忽略，缺的键补默认值。这样旧版本读新文件、
+/// 新版本读迁移中途的文件都不会整份失败。
+public struct InputSourceConfiguration: Codable, Sendable, Equatable {
+    public static let currentVersion = 2
+
+    public var version: Int
+    public var enabled: Bool
+    public var defaultSourceID: String?
+    public var restorePreviouslyUsed: Bool
+    public var addressBarSourceID: String?
+    public var apps: [String: InputSourceAppRule]
+    public var floatingApps: [String: String]
+    public var browserRules: [InputSourceBrowserRule]
+    /// 缓存。键见 `InputSourceContext.cacheKey`
+    public var memory: [String: String]
+    public var ignored: Set<String>
+    public var sourceNames: [String: String]
+    /// CJKV 修复默认关闭：ISP 出厂也默认关闭，先保证主路径简单
+    public var cjkvFixEnabled: Bool
+    public var cjkvFixStrategy: InputSourceCJKVStrategy
+
+    public init(version: Int = InputSourceConfiguration.currentVersion,
+                enabled: Bool = true,
+                defaultSourceID: String? = nil,
+                restorePreviouslyUsed: Bool = false,
+                addressBarSourceID: String? = nil,
+                apps: [String: InputSourceAppRule] = [:],
+                floatingApps: [String: String] = [:],
+                browserRules: [InputSourceBrowserRule] = [],
+                memory: [String: String] = [:],
+                ignored: Set<String> = [],
+                sourceNames: [String: String] = [:],
+                cjkvFixEnabled: Bool = false,
+                cjkvFixStrategy: InputSourceCJKVStrategy = .temporaryInputWindow) {
+        self.version = version
+        self.enabled = enabled
+        self.defaultSourceID = defaultSourceID
+        self.restorePreviouslyUsed = restorePreviouslyUsed
+        self.addressBarSourceID = addressBarSourceID
+        self.apps = apps
+        self.floatingApps = floatingApps
+        self.browserRules = browserRules
+        self.memory = memory
+        self.ignored = ignored
+        self.sourceNames = sourceNames
+        self.cjkvFixEnabled = cjkvFixEnabled
+        self.cjkvFixStrategy = cjkvFixStrategy
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case version, enabled, defaultSourceID, restorePreviouslyUsed, addressBarSourceID,
+             apps, floatingApps, browserRules, memory, ignored, sourceNames,
+             cjkvFixEnabled, cjkvFixStrategy
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // 旧版 input-source.json 没有 version，按 0 处理，迁移层据此识别
+        version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 0
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
-        rules = try container.decodeIfPresent([String: String].self, forKey: .rules) ?? [:]
+        defaultSourceID = try container.decodeIfPresent(String.self, forKey: .defaultSourceID)
+        restorePreviouslyUsed = try container.decodeIfPresent(Bool.self, forKey: .restorePreviouslyUsed) ?? false
+        addressBarSourceID = try container.decodeIfPresent(String.self, forKey: .addressBarSourceID)
+        apps = try container.decodeIfPresent([String: InputSourceAppRule].self, forKey: .apps) ?? [:]
+        floatingApps = try container.decodeIfPresent([String: String].self, forKey: .floatingApps) ?? [:]
+        browserRules = try container.decodeIfPresent([InputSourceBrowserRule].self, forKey: .browserRules) ?? []
         memory = try container.decodeIfPresent([String: String].self, forKey: .memory) ?? [:]
         ignored = Set(try container.decodeIfPresent([String].self, forKey: .ignored) ?? [])
-        switchDelayMs = try container.decodeIfPresent(Int.self, forKey: .switchDelayMs) ?? 0
-        addressBarSourceID = try container.decodeIfPresent(String.self, forKey: .addressBarSourceID)
-        siteRules = try container.decodeIfPresent([SiteRule].self, forKey: .siteRules) ?? []
         sourceNames = try container.decodeIfPresent([String: String].self, forKey: .sourceNames) ?? [:]
+        cjkvFixEnabled = try container.decodeIfPresent(Bool.self, forKey: .cjkvFixEnabled) ?? false
+        cjkvFixStrategy = try container.decodeIfPresent(InputSourceCJKVStrategy.self,
+                                                        forKey: .cjkvFixStrategy) ?? .temporaryInputWindow
     }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(version, forKey: .version)
         try container.encode(enabled, forKey: .enabled)
-        try container.encode(rules, forKey: .rules)
-        try container.encode(memory, forKey: .memory)
-        // Set 本身无序，排一下序让 JSON 每次写出来都一样，diff 才看得出真正改了什么
-        try container.encode(ignored.sorted(), forKey: .ignored)
-        try container.encode(switchDelayMs, forKey: .switchDelayMs)
+        try container.encodeIfPresent(defaultSourceID, forKey: .defaultSourceID)
+        try container.encode(restorePreviouslyUsed, forKey: .restorePreviouslyUsed)
         try container.encodeIfPresent(addressBarSourceID, forKey: .addressBarSourceID)
-        // 空数组不写，配置文件保持干净
-        if !siteRules.isEmpty {
-            try container.encode(siteRules, forKey: .siteRules)
-        }
-        if !sourceNames.isEmpty {
-            try container.encode(sourceNames, forKey: .sourceNames)
-        }
+        try container.encode(apps, forKey: .apps)
+        try container.encode(floatingApps, forKey: .floatingApps)
+        try container.encode(browserRules, forKey: .browserRules)
+        try container.encode(memory, forKey: .memory)
+        // Set 无序，写文件前排序，diff 才看得出真正改了什么
+        try container.encode(ignored.sorted(), forKey: .ignored)
+        try container.encode(sourceNames, forKey: .sourceNames)
+        try container.encode(cjkvFixEnabled, forKey: .cjkvFixEnabled)
+        try container.encode(cjkvFixStrategy, forKey: .cjkvFixStrategy)
     }
 }
 
-/// 一条配了、但当前系统里找不到的输入源。
-///
-/// 只描述「有多少处在引用它」，不持有配置本身：迁移时按 sourceID 原值批量替换，
-/// 用户不点迁移就什么都不动。
-public struct MissingSource: Sendable, Equatable, Identifiable {
-    public let sourceID: String
-    /// 从名字缓存里取的。真查不到就退回 ID，至少不是空白
-    public let name: String
-    /// 引用了它的 App 数（规则和记忆里同一个 App 只算一次）
-    public let appCount: Int
-    public let siteRuleCount: Int
-    public let addressBar: Bool
-
-    public init(sourceID: String,
-                name: String,
-                appCount: Int,
-                siteRuleCount: Int,
-                addressBar: Bool) {
-        self.sourceID = sourceID
-        self.name = name
-        self.appCount = appCount
-        self.siteRuleCount = siteRuleCount
-        self.addressBar = addressBar
-    }
-
-    public var id: String { sourceID }
-    public var total: Int { appCount + siteRuleCount + (addressBar ? 1 : 0) }
-
-    /// 「2 个 App、1 条网站规则」这种给人看的明细
-    public var breakdown: String {
-        var parts: [String] = []
-        if appCount > 0 { parts.append("\(appCount) 个 App") }
-        if siteRuleCount > 0 { parts.append("\(siteRuleCount) 条输入框规则") }
-        if addressBar { parts.append("地址栏") }
-        return parts.isEmpty ? "没有引用" : parts.joined(separator: "、")
-    }
-}
-
-/// 一次迁移改了多少处。用来在界面上回一句「已迁移 4 处」，也方便测试断言。
-public struct MigrationSummary: Sendable, Equatable {
-    public let apps: Int
-    public let siteRules: Int
-    public let addressBar: Bool
-
-    public init(apps: Int = 0, siteRules: Int = 0, addressBar: Bool = false) {
-        self.apps = apps
-        self.siteRules = siteRules
-        self.addressBar = addressBar
-    }
-
-    public static let none = MigrationSummary()
-    public var total: Int { apps + siteRules + (addressBar ? 1 : 0) }
-    public var isEmpty: Bool { total == 0 }
-}
-
-public enum InputSourceResolver {
-    /// 目标输入源。nil 表示「不干预」——没规则也没记忆时保持当前源，
-    /// 这比强行切回默认源更不容易和用户手动切换打架。
-    ///
-    /// 优先级：忽略 > 地址栏 > 网站规则 > App 输入框规则 > App 规则 > 记忆。
-    /// 越具体越优先：Chrome 敲网址、在 GitHub 写评论、在中文站写内容，期望的源不同；
-    /// 钉钉的聊天框和搜索框也不同。浏览器只区分到域名，输入框级别的区分留给 App。
-    public static func target(for key: String,
-                              settings: InputSourceSettings,
-                              inAddressBar: Bool = false,
-                              host: String? = nil,
-                              fieldLabel: String? = nil) -> String? {
-        // 忽略是最高优先级：连记忆都不参考，完全交给用户自己
-        guard !settings.ignored.contains(key) else { return nil }
-        if inAddressBar, let bar = settings.addressBarSourceID, !bar.isEmpty {
-            return bar
+/// 域名收敛：地址栏可能给 `dev-box.example.com:8443/session/abc`，
+/// 用户也可能直接粘 `https://GitHub.com/foo`，两种都要变成 `example.com`。
+public enum InputSourceHostNormalizer {
+    public static func normalize(_ raw: String?) -> String? {
+        guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !text.isEmpty else {
+            return nil
         }
-        if let site = SiteRuleMatcher.match(host: host, rules: settings.siteRules),
-           !site.sourceID.isEmpty {
-            return site.sourceID
+        if let scheme = text.range(of: "://") {
+            text = String(text[scheme.upperBound...])
         }
-        // key 就是 bundle id（拿不到时为 pid:…，不会和规则里的 bundle id 撞）
-        if let appRule = SiteRuleMatcher.match(app: key, label: fieldLabel, rules: settings.siteRules),
-           !appRule.sourceID.isEmpty {
-            return appRule.sourceID
+        if let cut = text.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) {
+            text = String(text[..<cut])
         }
-        if let rule = settings.rules[key], !rule.isEmpty {
-            return rule
+        // 去端口。IPv6 的 [::1]:3000 这种情况先不处理，个人用不到
+        if let colon = text.firstIndex(of: ":"), !text.hasPrefix("[") {
+            text = String(text[..<colon])
         }
-        if let remembered = settings.memory[key], !remembered.isEmpty {
-            return remembered
+        while text.hasPrefix("www.") {
+            text = String(text.dropFirst(4))
         }
-        return nil
-    }
-
-    /// 这个 App 是否值得记一笔。忽略的 App 不记，避免列表里堆一堆没用的条目。
-    public static func shouldRemember(_ key: String, settings: InputSourceSettings) -> Bool {
-        !settings.ignored.contains(key)
-    }
-}
-
-/// 设置持久化。规则量很小，一个 JSON 文件足够，也方便直接看。
-public struct InputSourceStore: Sendable {
-    public let url: URL
-
-    public init(directory: URL? = nil) throws {
-        let dir: URL
-        if let directory {
-            dir = directory
-        } else {
-            let base = try FileManager.default.url(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask,
-                appropriateFor: nil,
-                create: true
-            )
-            dir = base.appendingPathComponent("Baton", isDirectory: true)
-        }
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        url = dir.appendingPathComponent("input-source.json")
-    }
-
-    public func load() -> InputSourceSettings {
-        guard let data = try? Data(contentsOf: url),
-              let settings = try? JSONDecoder().decode(InputSourceSettings.self, from: data) else {
-            return InputSourceSettings()
-        }
-        return settings
-    }
-
-    public func save(_ settings: InputSourceSettings) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(settings).write(to: url, options: .atomic)
+        text = text.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return text.isEmpty ? nil : text
     }
 }

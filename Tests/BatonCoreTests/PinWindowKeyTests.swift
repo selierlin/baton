@@ -169,8 +169,8 @@ final class PinWindowKeyTests: XCTestCase {
         XCTAssertGreaterThan(controller.debugFrame.width, before)
     }
 
-    /// 滚轮缩放后，R 收起再按回来要回到滚动后的大小，而不是创建时的大小。
-    func testScrollZoomBecomesRestoreTarget() throws {
+    /// 滚轮放大后，R 收起再按回来要回到「贴图那一刻」的大小，而不是滚出来的大小。
+    func testScrollZoomDoesNotReplaceOriginalSize() throws {
         let (controller, _) = try makePin(width: 800, height: 400)
         XCTAssertEqual(controller.debugZoom, 1, accuracy: 0.001)
 
@@ -183,7 +183,22 @@ final class PinWindowKeyTests: XCTestCase {
         XCTAssertEqual(max(controller.debugFrame.width, controller.debugFrame.height), 160, accuracy: 1)
 
         XCTAssertTrue(controller.handleKey(key(15)))
-        XCTAssertEqual(controller.debugZoom, zoomed, accuracy: 0.001, "R 要还原到滚出来的大小")
+        XCTAssertEqual(controller.debugZoom, 1, accuracy: 0.001, "R 的原样固定是贴图时的尺寸")
+        XCTAssertEqual(controller.debugFrame.width, 800, accuracy: 1)
+    }
+
+    /// 键盘放大后 R 收起再按回来，同样回到贴图时的尺寸。
+    func testKeyboardZoomDoesNotReplaceOriginalSize() throws {
+        let (controller, _) = try makePin(width: 800, height: 400)
+        XCTAssertEqual(controller.debugZoom, 1, accuracy: 0.001)
+        XCTAssertTrue(controller.handleKey(key(24)))
+        XCTAssertTrue(controller.handleKey(key(24)))
+        XCTAssertGreaterThan(controller.debugZoom, 1.1)
+        XCTAssertTrue(controller.handleKey(key(15)))
+        XCTAssertEqual(max(controller.debugFrame.width, controller.debugFrame.height), 160, accuracy: 1)
+        XCTAssertTrue(controller.handleKey(key(15)))
+        XCTAssertEqual(controller.debugZoom, 1, accuracy: 0.001, "R 要还原到贴图时的尺寸")
+        XCTAssertEqual(controller.debugFrame.width, 800, accuracy: 1)
     }
 
     func testScrollDownShrinks() throws {
@@ -206,7 +221,7 @@ final class PinWindowKeyTests: XCTestCase {
         XCTAssertTrue(controller.handleKey(key(15)))
         XCTAssertEqual(max(controller.debugFrame.width, controller.debugFrame.height), 160, accuracy: 1)
         XCTAssertTrue(controller.handleKey(key(15)))
-        XCTAssertGreaterThan(controller.debugZoom, 1)
+        XCTAssertEqual(controller.debugZoom, 1, accuracy: 0.001, "R 的原样固定是贴图时的尺寸")
     }
 
     /// 缩略态里滚一下要围着指针长大。

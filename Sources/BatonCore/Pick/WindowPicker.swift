@@ -93,8 +93,23 @@ public enum WindowPicker {
         }
     }
 
+    /// 菜单栏是 Window Server 的独立窗口（layer 24，整条横跨屏幕顶部），
+    /// 不属于任何 App 的普通窗口。`isCandidate` 只要 layer 0，所以悬停拾取会漏掉它。
+    public static func isMenuBar(_ info: WindowInfo) -> Bool {
+        info.layer == 24 && info.bounds.width >= 100 && info.bounds.height > 0
+    }
+
+    public static func menuBar(at point: CGPoint, from windows: [WindowInfo]) -> WindowInfo? {
+        windows.first { isMenuBar($0) && $0.bounds.contains(point) }
+    }
+
     /// 只读一次，调用方自己决定缓存多久。
     public static func enumerate(excludingPID: pid_t? = nil) -> [WindowInfo] {
+        enumerateAll().filter { isCandidate($0, excludingPID: excludingPID) }
+    }
+
+    /// 不过滤 layer 的全量列表：菜单栏 / Dock 这类系统窗口也在里面。
+    public static func enumerateAll() -> [WindowInfo] {
         // 不 `.excludeDesktopElements`：壁纸/桌面图标本来就不在 layer 0，
         // 由 isCandidate 统一判定，规则只留一处。
         let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
@@ -108,7 +123,7 @@ public enum WindowPicker {
             var bounds = CGRect.zero
             guard CGRectMakeWithDictionaryRepresentation(boundsDict as CFDictionary, &bounds) else { continue }
 
-            let info = WindowInfo(
+            result.append(WindowInfo(
                 windowID: entry[kCGWindowNumber as String] as? Int ?? 0,
                 ownerPID: pid_t((entry[kCGWindowOwnerPID as String] as? Int) ?? 0),
                 ownerName: entry[kCGWindowOwnerName as String] as? String ?? "",
@@ -116,10 +131,7 @@ public enum WindowPicker {
                 layer: entry[kCGWindowLayer as String] as? Int ?? 0,
                 alpha: entry[kCGWindowAlpha as String] as? Double ?? 0,
                 bounds: bounds
-            )
-            if isCandidate(info, excludingPID: excludingPID) {
-                result.append(info)
-            }
+            ))
         }
         return result
     }

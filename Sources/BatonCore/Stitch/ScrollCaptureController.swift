@@ -17,10 +17,11 @@ public final class ScrollCaptureController {
     ///
     /// 手在滚的时候必须抓得够密：间隔一大，两帧就没有重叠区，
     /// 中间那段从来没被拍到过，谁也补不回来（实测「滚太快中间漏一段」）。
-    /// 复用 `RegionCaptureSession` 后单帧约 42ms（含 SCK 合成），
-    /// 所以滚动期间压到 90ms，位移基本落在 1/4 屏内；停手后放松回 500ms。
-    private static let activeInterval = Duration.milliseconds(90)
-    private static let idleInterval = Duration.milliseconds(500)
+    /// 复用 `RegionCaptureSession` 后单帧约 42ms（含 SCK 合成）。
+    /// 采样按固定节拍排期（不是「抓完再睡」），否则实际间隔 = 抓帧耗时 + sleep，
+    /// 每帧会多白等一个抓帧时长，单帧位移变大更容易断。滚动期间 80ms 一帧。
+    private static let activeInterval: TimeInterval = 0.08
+    private static let idleInterval: TimeInterval = 0.5
     /// 上一帧前进过，多久之内算「还在滚」。
     private static let activeWindow: TimeInterval = 1.2
 
@@ -86,6 +87,7 @@ public final class ScrollCaptureController {
         let started = Date()
         var lastAdvanceAt = Date.distantPast
         var lastHudUpdate = Date.distantPast
+        var nextTick = Date()
         var advanced = false
         var misses = 0
         var overspeedTicks = 0
@@ -97,7 +99,11 @@ public final class ScrollCaptureController {
             if Date().timeIntervalSince(started) > Self.hardTimeout { break }
 
             let scrolling = Date().timeIntervalSince(lastAdvanceAt) < Self.activeWindow
-            try? await Task.sleep(for: scrolling ? Self.activeInterval : Self.idleInterval)
+            let wait = nextTick.timeIntervalSinceNow
+            if wait > 0 {
+                try? await Task.sleep(for: .seconds(wait))
+            }
+            nextTick = Date().addingTimeInterval(scrolling ? Self.activeInterval : Self.idleInterval)
 
             guard let frame = try? await capturer.capture() else {
                 continue

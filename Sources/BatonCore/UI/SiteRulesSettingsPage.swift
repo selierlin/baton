@@ -1,10 +1,10 @@
 import AppKit
 
-/// 网站 / App 输入框规则设置页。
+/// 网站规则设置页。
 ///
-/// 网站规则 = 域名 + 输入法，整站生效；App 规则 = App + 可选输入框关键字 + 输入法。
-/// 添加走「采集」：点按钮后 8 秒内切到目标。浏览器读到当前网站就弹编辑器；
-/// App 里点一下那个输入框，App 名和 placeholder 自动填上，不用手抄无障碍文案。
+/// 网站规则 = 域名 + 输入法，默认连子域一起生效。浏览器的地址栏和网页正文
+/// 都归到同一个域名，不再按输入框区分。
+/// 添加走「采集」：点按钮后 8 秒内切到浏览器，读到当前网站就弹编辑器。
 @MainActor
 final class SiteRulesSettingsPage: NSView {
     var onChange: (() -> Void)?
@@ -20,7 +20,7 @@ final class SiteRulesSettingsPage: NSView {
     private var captureTimer: Timer?
     private var captureDeadline: Date?
 
-    private var rows: [SiteRuleRow] = []
+    private var rows: [BrowserRuleRow] = []
     private var hitTimer: Timer?
     /// 规则表的指纹（id + 源）。导入配置等外部改动靠它发现变化并重建列表
     private var rulesSignature = ""
@@ -57,7 +57,7 @@ final class SiteRulesSettingsPage: NSView {
         captureNote.textColor = .secondaryLabelColor
         captureNote.lineBreakMode = .byWordWrapping
         captureNote.maximumNumberOfLines = 2
-        captureNote.stringValue = "点按钮后 8 秒内切到浏览器或任意 App：浏览器读到当前网站就建规则；App 里点一下要设置的输入框。"
+        captureNote.stringValue = "点按钮后 8 秒内切到浏览器并打开目标网站，读到当前域名就建规则。"
 
         let buttonRow = NSStackView(views: [captureButton, captureNote])
         buttonRow.orientation = .horizontal
@@ -105,7 +105,7 @@ final class SiteRulesSettingsPage: NSView {
     private func refreshHits() {
         guard let service else { return }
         // 导入配置等外部改动不会走本页的 reload，靠指纹发现变化把列表重建出来
-        if Self.signature(of: service.siteRules) != rulesSignature {
+        if Self.signature(of: service.browserRules) != rulesSignature {
             rebuildRules()
             return
         }
@@ -114,8 +114,10 @@ final class SiteRulesSettingsPage: NSView {
         }
     }
 
-    private static func signature(of rules: [SiteRule]) -> String {
-        rules.map { "\($0.id)=\($0.sourceID)" }.sorted().joined(separator: ";")
+    private static func signature(of rules: [InputSourceBrowserRule]) -> String {
+        rules.map { "\($0.id)=\($0.sourceID)=\($0.disabled)" }
+            .sorted()
+            .joined(separator: ";")
     }
 
     private func rebuildRules() {
@@ -129,43 +131,31 @@ final class SiteRulesSettingsPage: NSView {
             return
         }
 
-        let rules = service.siteRules
+        let rules = service.browserRules
         rulesSignature = Self.signature(of: rules)
         countLabel.stringValue = rules.isEmpty
-            ? "还没有规则。网站按域名一条；App 可以配多条，按输入框区分。"
-            : "\(rules.count) 条规则（网站按域名，App 按输入框关键字）"
+            ? "还没有规则。一个域名一条，默认连子域一起生效。"
+            : "\(rules.count) 条规则（按域名匹配）"
         captureButton.isEnabled = captureTimer == nil
 
         guard !rules.isEmpty else {
-            rulesBox?.setEmptyText("点下面的「采集规则…」，8 秒内切到浏览器或目标 App。")
+            rulesBox?.setEmptyText("点下面的「采集规则…」，8 秒内切到要设置的网站。")
             return
         }
 
         let sources = service.installedSources
-        let appNames = Self.appNames(for: rules)
-        let ordered = rules.sorted {
-            if $0.isAppRule != $1.isAppRule { return !$0.isAppRule }
-            let l = $0.isAppRule ? (appNames[$0.app ?? ""] ?? $0.app ?? "") : $0.host
-            let r = $1.isAppRule ? (appNames[$1.app ?? ""] ?? $1.app ?? "") : $1.host
-            if l != r { return l.localizedStandardCompare(r) == .orderedAscending }
-            return ($0.keyword ?? "") < ($1.keyword ?? "")
-        }
-        for rule in ordered {
-            let title = rule.isAppRule
-                ? (appNames[rule.app ?? ""] ?? rule.app ?? "未知 App")
-                : rule.host
-            let row = SiteRuleRow(rule: rule,
-                                  title: title,
-                                  sources: sources,
-                                  missingName: service.isSourceAvailable(rule.sourceID)
-                                      ? nil
-                                      : (service.sourceName(id: rule.sourceID) ?? rule.sourceID))
+        for rule in rules {
+            let row = BrowserRuleRow(rule: rule,
+                                     sources: sources,
+                                     missingName: service.isSourceAvailable(rule.sourceID)
+                                         ? nil
+                                         : (service.sourceName(id: rule.sourceID) ?? rule.sourceID))
             row.onSource = { [weak self] sourceID in
-                service.setSiteRuleSource(id: rule.id, sourceID: sourceID)
+                service.setBrowserRuleSource(id: rule.id, sourceID: sourceID)
                 self?.onChange?()
             }
             row.onRemove = { [weak self] in
-                service.removeSiteRule(id: rule.id)
+                service.removeBrowserRule(id: rule.id)
                 self?.reload()
                 self?.onChange?()
             }
@@ -173,21 +163,6 @@ final class SiteRulesSettingsPage: NSView {
             rows.append(row)
         }
         refreshHits()
-    }
-
-    /// bundle id → App 名。已安装清单覆盖绝大多数情况，运行中的 App 兜住开发版和移动过的副本。
-    private static func appNames(for rules: [SiteRule]) -> [String: String] {
-        let ids = Set(rules.compactMap { $0.app })
-        guard !ids.isEmpty else { return [:] }
-        var names: [String: String] = [:]
-        for entry in InstalledAppCatalog.shared.all where ids.contains(entry.bundleID) {
-            names[entry.bundleID] = entry.name
-        }
-        for app in NSWorkspace.shared.runningApplications {
-            guard let id = app.bundleIdentifier, ids.contains(id), names[id] == nil else { continue }
-            names[id] = app.localizedName ?? id
-        }
-        return names
     }
 
     private func addRow(_ view: NSView, to stack: NSStackView) {
@@ -223,7 +198,7 @@ final class SiteRulesSettingsPage: NSView {
 
         guard Date() < deadline else {
             stopCapture()
-            captureNote.stringValue = "没读到输入框。确认切到了 Chrome / Safari 或目标 App，并且窗口没被最小化。"
+            captureNote.stringValue = "没读到网站。确认切到了 Chrome / Safari，并且窗口没被最小化。"
             return
         }
 
@@ -232,38 +207,21 @@ final class SiteRulesSettingsPage: NSView {
         guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               front.activationPolicy == .regular,
-              let bundleID = front.bundleIdentifier else {
+              let bundleID = front.bundleIdentifier,
+              BrowserContextReader.isSupported(bundleID) else {
             return
         }
 
-        // 浏览器：按域名切换。读到当前站点就够，不用点输入框——
-        // 地址栏、网页输入框、正文都归到同一个域名
-        if BrowserContextReader.isSupported(bundleID) {
-            let context = BrowserContextReader.read(pid: front.processIdentifier, needHost: true)
-            guard let host = context.host, !host.isEmpty else { return }
-            stopCapture()
-            presentEditor(scope: .site, host: host, keyword: nil, capturedField: false)
-            return
-        }
-
-        // 普通 App：只认「焦点落在文本框」。读不到文案就退成整 App 规则——
-        // 钉钉这类自绘 App 的聊天框一个文案属性都没有，不给回退就完全没法配
-        let field = BrowserContextReader.readField(pid: front.processIdentifier)
-        guard field.kind == .field else { return }
+        let context = BrowserContextReader.read(pid: front.processIdentifier, needHost: true)
+        guard let host = InputSourceHostNormalizer.normalize(context.host) else { return }
         stopCapture()
-        let scope = SiteRuleEditorView.Scope.app(bundleID: bundleID,
-                                                name: front.localizedName ?? bundleID)
-        guard let label = field.label, !label.isEmpty else {
-            presentEditor(scope: scope, host: "", keyword: nil, capturedField: false)
-            return
-        }
-        presentEditor(scope: scope, host: "", keyword: label, capturedField: true)
+        presentEditor(host: host)
     }
 
     private func updateCaptureNote() {
         guard let deadline = captureDeadline else { return }
         let left = max(0, Int(deadline.timeIntervalSinceNow.rounded(.up)))
-        captureNote.stringValue = "已开始采集：还剩 \(left) 秒，去浏览器点一下要设置的输入框…"
+        captureNote.stringValue = "已开始采集：还剩 \(left) 秒，切到目标网站…"
     }
 
     private func stopCapture() {
@@ -275,54 +233,33 @@ final class SiteRulesSettingsPage: NSView {
 
     // MARK: - 编辑对话框
 
-    private func presentEditor(scope: SiteRuleEditorView.Scope,
-                               host: String,
-                               keyword: String?,
-                               capturedField: Bool) {
+    private func presentEditor(host: String) {
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
 
-        let isApp = scope.isApp
         let alert = NSAlert()
-        alert.messageText = isApp
-            ? (capturedField ? "新增 App 输入框规则（已采集输入框）" : "新增 App 输入框规则")
-            : "新增网站规则"
-        if isApp {
-            alert.informativeText = capturedField
-                ? "关键字按「包含」匹配输入框文案。同一个 App 可以配多条：聊天框一个源、搜索框另一个源。"
-                : "这个输入框读不到提示文案，先按整 App 建：该 App 里没被更具体规则命中的输入框都用这个源。"
-        } else {
-            alert.informativeText = "整个网站的所有输入框都用这个源。App 里的某个输入框要单独设置，用 App 规则。"
-        }
+        alert.messageText = "新增网站规则"
+        alert.informativeText = "整个网站的所有输入框都用这个源。默认连子域一起生效。"
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "取消")
-        alert.accessoryView = makeEditorView(scope: scope, host: host, keyword: keyword)
+        alert.accessoryView = makeEditorView(host: host)
 
         guard alert.runModal() == .alertFirstButtonReturn,
               let editor = alert.accessoryView as? SiteRuleEditorView else { return }
-        guard let service else { return }
+        guard let service, let host = InputSourceHostNormalizer.normalize(editor.host) else { return }
 
-        switch editor.scope {
-        case .site:
-            service.addSiteRule(SiteRule(host: editor.host,
-                                         keyword: editor.keyword,
-                                         sourceID: editor.sourceID))
-        case .app(let bundleID, _):
-            service.addSiteRule(SiteRule(app: bundleID,
-                                         keyword: editor.keyword,
-                                         sourceID: editor.sourceID))
-        }
+        service.addBrowserRule(InputSourceBrowserRule(
+            type: editor.includesSubdomains ? .domainSuffix : .domain,
+            value: host,
+            sourceID: editor.sourceID
+        ))
         reload()
         onChange?()
-        captureNote.stringValue = "已添加 \(editor.scopeTitle)\(editor.keyword.isEmpty ? "" : " › \(editor.keyword)")"
+        captureNote.stringValue = "已添加 \(host)"
     }
 
-    private func makeEditorView(scope: SiteRuleEditorView.Scope,
-                                host: String,
-                                keyword: String?) -> SiteRuleEditorView {
-        SiteRuleEditorView(scope: scope,
-                           host: host,
-                           keyword: keyword ?? "",
+    private func makeEditorView(host: String) -> SiteRuleEditorView {
+        SiteRuleEditorView(host: host,
                            sources: service?.installedSources ?? [],
                            selected: service?.currentSourceID)
     }
@@ -330,59 +267,25 @@ final class SiteRulesSettingsPage: NSView {
 
 // MARK: - 采集结果编辑
 
-/// 三个字段的小面板：作用域 / 输入框关键字 / 输入法。
-/// 用固定坐标而不是 Auto Layout：`NSAlert.accessoryView` 只认 frame，约束容易算出 0 高。
+/// 域名 / 是否含子域 / 输入法。用固定坐标而不是 Auto Layout：
+/// `NSAlert.accessoryView` 只认 frame，约束容易算出 0 高。
 @MainActor
 private final class SiteRuleEditorView: NSView {
-    enum Scope: Equatable {
-        /// 网站规则：域名可编辑
-        case site
-        /// App 输入框规则：bundle id 固定，界面上只显示 App 名
-        case app(bundleID: String, name: String)
-
-        var isApp: Bool {
-            if case .app = self { return true }
-            return false
-        }
-
-        var appName: String {
-            if case .app(_, let name) = self { return name }
-            return ""
-        }
-    }
-
-    let scope: Scope
     let hostField = NSTextField()
-    let keywordField = NSTextField()
+    let subdomainCheck = NSButton(checkboxWithTitle: "包含子域", target: nil, action: nil)
     let sourcePopup = NSPopUpButton()
 
     var host: String { hostField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var keyword: String { keywordField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var includesSubdomains: Bool { subdomainCheck.state == .on }
     var sourceID: String { (sourcePopup.selectedItem?.representedObject as? String) ?? "" }
 
-    /// 回执文案用的作用域名
-    var scopeTitle: String {
-        switch scope {
-        case .site: return host
-        case .app(_, let name): return name
-        }
-    }
+    init(host: String, sources: [InputSourceInfo], selected: String?) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 340, height: 92))
 
-    init(scope: Scope, host: String, keyword: String, sources: [InputSourceInfo], selected: String?) {
-        self.scope = scope
-        // 网站规则只看域名；输入框关键字只有 App 规则用得上
-        let rowHeight: CGFloat = 30
-        let rowCount: CGFloat = scope.isApp ? 3 : 2
-        super.init(frame: NSRect(x: 0, y: 0, width: 340, height: rowCount * rowHeight + 2))
-
-        hostField.stringValue = scope.isApp ? scope.appName : host
-        hostField.placeholderString = scope.isApp ? "" : "github.com"
-        // App 规则的 bundle id 是采集来的，让用户手改只会改成不存在的值
-        hostField.isEditable = !scope.isApp
-        hostField.isSelectable = !scope.isApp
-        if scope.isApp { hostField.textColor = .secondaryLabelColor }
-        keywordField.stringValue = keyword
-        keywordField.placeholderString = "输入框提示文案，如「搜索」"
+        hostField.stringValue = host
+        hostField.placeholderString = "github.com"
+        subdomainCheck.state = .on
+        subdomainCheck.font = .systemFont(ofSize: 11)
 
         for source in sources {
             sourcePopup.addItem(withTitle: source.name)
@@ -393,12 +296,14 @@ private final class SiteRuleEditorView: NSView {
             sourcePopup.selectItem(at: index)
         }
 
-        let rows: [(String, NSView)] = scope.isApp
-            ? [("应用", hostField), ("输入框关键字", keywordField), ("输入法", sourcePopup)]
-            : [("域名", hostField), ("输入法", sourcePopup)]
-        let height = rowCount * rowHeight + 2
+        let rows: [(String, NSView)] = [
+            ("域名", hostField),
+            ("匹配", subdomainCheck),
+            ("输入法", sourcePopup),
+        ]
+        let height: CGFloat = 92
         for (offset, row) in rows.enumerated() {
-            let top = height - 26 - CGFloat(offset) * rowHeight
+            let top = height - 26 - CGFloat(offset) * 30
             let label = NSTextField(labelWithString: row.0)
             label.font = .systemFont(ofSize: 11)
             label.textColor = .secondaryLabelColor
@@ -418,7 +323,7 @@ private final class SiteRuleEditorView: NSView {
 // MARK: - 一行规则
 
 @MainActor
-private final class SiteRuleRow: NSStackView {
+private final class BrowserRuleRow: NSStackView {
     var onSource: ((String) -> Void)?
     var onRemove: (() -> Void)?
 
@@ -428,7 +333,7 @@ private final class SiteRuleRow: NSStackView {
     private let hitLabel = NSTextField(labelWithString: "")
     private let ruleSourceID: String
 
-    init(rule: SiteRule, title: String, sources: [InputSourceInfo], missingName: String? = nil) {
+    init(rule: InputSourceBrowserRule, sources: [InputSourceInfo], missingName: String? = nil) {
         self.ruleID = rule.id
         self.ruleSourceID = rule.sourceID
         super.init(frame: .zero)
@@ -437,17 +342,15 @@ private final class SiteRuleRow: NSStackView {
         spacing = 8
         edgeInsets = NSEdgeInsets(top: 3, left: 0, bottom: 3, right: 0)
 
-        let host = NSTextField(labelWithString: title)
+        let host = NSTextField(labelWithString: rule.value)
         host.font = .systemFont(ofSize: 12)
         host.lineBreakMode = .byTruncatingTail
         host.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         host.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
 
-        let scope = NSTextField(labelWithString: rule.isSiteWide
-                                ? rule.displayKeyword
-                                : "含「\(rule.keyword ?? "")」")
+        let scope = NSTextField(labelWithString: Self.scopeText(for: rule))
         scope.font = .systemFont(ofSize: 11)
-        scope.textColor = rule.isSiteWide ? .tertiaryLabelColor : .secondaryLabelColor
+        scope.textColor = rule.disabled ? .tertiaryLabelColor : .secondaryLabelColor
         scope.lineBreakMode = .byTruncatingTail
         scope.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         scope.widthAnchor.constraint(greaterThanOrEqualToConstant: 90).isActive = true
@@ -458,7 +361,7 @@ private final class SiteRuleRow: NSStackView {
         hitLabel.alignment = .right
         hitLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         hitLabel.widthAnchor.constraint(equalToConstant: 72).isActive = true
-        setLastHit(nil)
+        setLastHit(rule.lastUsed)
 
         popup.font = .systemFont(ofSize: 11)
         popup.controlSize = .small
@@ -497,26 +400,25 @@ private final class SiteRuleRow: NSStackView {
         spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
         spacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
 
-        var line: [NSView] = [host, scope]
-
-        // 「App」标出作用域是应用而不是网站：两类规则混在一列里，只靠名字分不清
-        if rule.isAppRule {
-            let badge = NSTextField(labelWithString: "App")
-            badge.font = .systemFont(ofSize: 9)
-            badge.textColor = .tertiaryLabelColor
-            badge.toolTip = "这条规则只在 \(title) 里生效，按输入框文案区分"
-            badge.setContentHuggingPriority(.required, for: .horizontal)
-            line.append(badge)
-        }
-
-        line += [spacer, hitLabel, popup, remove]
-        for view in line {
+        for view in [host, scope, spacer, hitLabel, popup, remove] as [NSView] {
             addArrangedSubview(view)
         }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private static func scopeText(for rule: InputSourceBrowserRule) -> String {
+        if rule.disabled { return "已停用" }
+        switch rule.type {
+        case .domainSuffix:
+            return "含子域"
+        case .domain:
+            return "仅此域名"
+        case .urlRegex:
+            return "正则"
+        }
+    }
 
     /// 只改文案，不重建视图：设置窗口开着时也能看到命中时间在走，而且不会把打开的下拉框顶掉。
     func setLastHit(_ date: Date?) {

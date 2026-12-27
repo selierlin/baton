@@ -24,6 +24,7 @@ public enum HotkeyAction: String, CaseIterable, Sendable {
     case recordScreen
     case recordWindow
     case recordApp
+    case toggleMenuBarFold
 
     public var title: String {
         switch self {
@@ -47,6 +48,7 @@ public enum HotkeyAction: String, CaseIterable, Sendable {
         case .recordScreen: return "全屏录制"
         case .recordWindow: return "窗口录制"
         case .recordApp: return "应用录制"
+        case .toggleMenuBarFold: return "收起/展开菜单栏图标"
         }
     }
 
@@ -75,6 +77,8 @@ public enum HotkeyAction: String, CaseIterable, Sendable {
         case .recordScreen: return KeyCombo(keyCode: UInt32(kVK_ANSI_9), modifiers: UInt32(cmdKey | controlKey))
         case .recordWindow: return KeyCombo(keyCode: UInt32(kVK_ANSI_0), modifiers: UInt32(cmdKey | controlKey))
         case .recordApp: return KeyCombo(keyCode: UInt32(kVK_ANSI_Minus), modifiers: UInt32(cmdKey | controlKey))
+        // B = bar；⌃⌘ 组里 B 还空着
+        case .toggleMenuBarFold: return KeyCombo(keyCode: UInt32(kVK_ANSI_B), modifiers: UInt32(cmdKey | controlKey))
         }
     }
 }
