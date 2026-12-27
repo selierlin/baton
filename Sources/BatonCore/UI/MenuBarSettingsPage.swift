@@ -139,6 +139,7 @@ final class MenuBarSettingsPage: NSView {
         line.orientation = .horizontal
         line.alignment = .centerY
         line.spacing = 6
+        line.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
         return line
     }
 
